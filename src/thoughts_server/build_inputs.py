@@ -189,6 +189,115 @@ def register_build_input_snapshot(
     )
 
 
+# Sources whose text can name a build input (a figure in Markdown or LaTeX), read to keep inputs a device left out.
+_NAMING_SUFFIXES = frozenset({".md", ".markdown", ".tex", ".sty", ".cls", ".bib", ".html", ".css", ".txt"})
+_NAMING_LIMIT = 4 * 1024 * 1024
+
+
+def _names_in_sources(session: Session, store: ObjectStore, project: str) -> str:
+    """The text of the Project's sources that can name an input, joined (bounded per file)."""
+    texts = []
+    for row in session.scalars(
+        select(SourceFile).where(SourceFile.path.startswith(project + "/", autoescape=True), SourceFile.deleted.is_(False))
+    ):
+        if Path(row.path).suffix.casefold() not in _NAMING_SUFFIXES:
+            continue
+        with suppress(OSError):
+            path = store.path(row.object_sha256)
+            if path.stat().st_size <= _NAMING_LIMIT:
+                texts.append(path.read_bytes().decode("utf-8", "replace"))
+    return "\n".join(texts)
+
+
+def is_page_input(entry: object, project: str | None) -> bool:
+    """Whether a build-input entry is an HTML page of the target's own source folder.
+
+    The device decides which pages a PDF carries (the pages it links, and every page for the folder's
+    alphabetically first PDF; 27 Nov 2026), so it lists only those. Another note of the folder naming a page
+    does not make this PDF carry it: adding such pages back made the newest list differ from the Mac's on
+    every Sync, and the Mac sent all its lists again each time (30 Nov 2026).
+    """
+    from .source_resources import is_html_source_path
+
+    return (isinstance(entry, dict) and entry.get("role") == "asset" and isinstance(project, str)
+            and is_html_source_path(entry.get("path"), project))
+
+
+def _carried_pages(session: Session, target: str) -> set[str] | None:
+    """The HTML pages ``target``'s last build carries by its own links: None when it carries every page of
+    its folder (the folder's first PDF), an empty set when the build predates 27 Nov 2026. Builds before
+    then carried every page whatever the PDF linked, so their record says nothing about what the PDF needs
+    (30 Nov 2026: 92 such PDFs kept their pages and the Mac kept sending their lists)."""
+    publication = session.get(Publication, target)
+    pages = (publication.metadata_json or {}).get("html_pages") if publication is not None else None
+    if not isinstance(pages, dict) or pages.get("version") != 1 or not isinstance(pages.get("carries_all"), bool):
+        return set()
+    if pages["carries_all"]:
+        return None
+    linked = pages.get("linked")
+    return {path for path in linked if isinstance(path, str)} if isinstance(linked, list) else set()
+
+
+def _named(path: str, text: str) -> bool:
+    name = Path(path)
+    # LaTeX may leave the extension out (\includegraphics{figures/plot}); a short stem names too much.
+    return name.name in text or (len(name.stem) >= 4 and name.stem in text)
+
+
+def register_device_build_inputs(
+    session: Session, store: ObjectStore, device_id: str, request: BuildInputSnapshotRequest
+) -> BuildInputSnapshotRecord:
+    """A device's build-input list, as POST /v1/build-input-snapshots registers it.
+
+    A device that has not downloaded a Project's inputs yet (one signed in for the first time) lists none of
+    them, and the newest list is what builds use (24 Nov 2026: 42 PDFs stopped building). So when the list
+    leaves out inputs of the target's newest list that the Project's sources still name, the newest list
+    becomes the device's list plus those inputs; the device gets its own list back. An input no source names
+    any more is left out, as the device asked. So is an HTML page of the folder ([is_page_input]) that the
+    PDF's last build does not link ([_carried_pages]): which pages a PDF carries is the device's choice.
+    """
+    from .models import utc_now
+    from .schemas import BuildInputEntry
+
+    latest = latest_build_input_snapshot(session, request.target)
+    record = register_build_input_snapshot(session, store, device_id, request)
+    if latest is None or latest.sha256 == record.sha256:
+        return record
+
+    def newest(sha256: str) -> BuildInputSnapshotRecord:
+        # A list sent again (the same as an older one) is the device's newest word too.
+        session.get(BuildInputSnapshot, sha256).created_at = utc_now()
+        session.commit()
+        return record
+
+    listed = {entry.path for entry in request.entries}
+    dropped = [entry for entry in latest.entries_json or [] if isinstance(entry, dict) and entry.get("path") not in listed]
+    if any(is_page_input(entry, request.project) for entry in dropped):
+        carried = _carried_pages(session, request.target)
+        dropped = [entry for entry in dropped
+                   if not is_page_input(entry, request.project) or carried is None or entry.get("path") in carried]
+    if not dropped or latest.project != request.project:
+        return newest(record.sha256)
+    text = _names_in_sources(session, store, request.project)
+    kept = []
+    for entry in dropped:
+        if not _named(entry["path"], text):
+            continue
+        stored = session.get(ObjectRecord, entry.get("sha256"))
+        if stored is None or not store.path(stored.sha256).is_file():
+            continue
+        kept.append(BuildInputEntry(**{key: entry[key] for key in ("path", "sha256", "size_bytes", "media_type", "role")}))
+    if not kept:
+        return newest(record.sha256)
+    merged = request.model_copy(update={"entries": [*request.entries, *kept]})
+    try:
+        complete = register_build_input_snapshot(session, store, device_id, merged)
+    except (BuildInputError, ValueError):
+        session.rollback()
+        return newest(record.sha256)
+    return newest(complete.sha256)
+
+
 def latest_build_input_snapshot(session: Session, target: str) -> BuildInputSnapshot | None:
     return session.scalar(
         select(BuildInputSnapshot)

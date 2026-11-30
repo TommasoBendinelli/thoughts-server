@@ -1,0 +1,77 @@
+% Fixture of tests/test_reading_overlays.py: a real multi-page LaTeX PDF (pdflatex, hyperref) whose
+% paragraphs wrap over many lines, one of them across a page break, with an equation (equation.1),
+% sections (section.1 ...), inline math with sub- and superscripts, and words hyphenated at line ends.
+% Rebuild: pdflatex guide.tex (twice), then keep guide.pdf; the tests read the committed PDF.
+\pdfinfoomitdate=1
+\pdftrailerid{}
+\pdfsuppressptexinfo=-1
+\documentclass[11pt]{article}
+\usepackage[paperwidth=5.5in,paperheight=7in,margin=0.7in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\begin{document}
+
+\section{Distillation in brief}
+
+Knowledge distillation trains a small student network to imitate a larger teacher network.
+The student sees the teacher's whole distribution over the next token instead of a single
+sampled answer, so every position of every sequence carries a dense learning signal. This is
+why distillation is often far cheaper than reinforcement learning from scratch, which only
+receives one scalar reward at the end of a long generation. Practitioners usually start
+from a pretrained checkpoint, collect prompts from the target domain and minimise a divergence
+between the two distributions with ordinary gradient descent.
+
+The choice of data decides what the student learns. Off-policy distillation trains on
+sequences that the teacher wrote, which is simple and stable but leaves the student unprepared
+for its own mistakes: at test time it conditions on prefixes the teacher would never produce.
+On-policy distillation instead samples the sequences from the student and asks the teacher to
+grade every token of them. The student then practises recovering from exactly the errors it
+tends to make, while still receiving the teacher's dense per-token feedback.
+
+\section{The objective}
+
+For a prompt $x$ and a sampled continuation $y_{1:T}$, the per-token reverse divergence is
+\begin{equation}
+  \mathcal{L}(\theta) = \sum_{t=1}^{T} \operatorname{KL}\bigl(\pi_\theta(\cdot \mid x, y_{<t})
+  \,\|\, \pi_{\mathrm{teacher}}(\cdot \mid x, y_{<t})\bigr), \label{eq:loss}
+\end{equation}
+where $\pi_\theta$ is the student and the sum runs over all positions. Reverse KL is
+mode seeking: the student is punished for putting probability where the teacher puts almost
+none, and it is free to ignore some of the teacher's modes. Reverse KL has natural synergy with
+reinforcement learning, which also optimises a reverse divergence to a reference policy, so the
+same infrastructure can compute both. The gradient of equation~\eqref{eq:loss} needs only
+log-probabilities of tokens the student actually generated, which keeps the memory footprint of
+a training step close to that of supervised fine-tuning with a batch size of $2^{10}$ sequences.
+
+\section{Costs and trade-offs}
+
+A teacher forward pass is needed for every sampled sequence, and on a long horizon this can
+dominate the budget. Caching the teacher's log-probabilities does not help, because the student
+samples new sequences after every update and the cache would be stale almost immediately.
+Several groups therefore run the teacher on separate accelerators and stream its outputs to the
+trainer, overlapping generation, grading and optimisation as in a pipelined assembly line. When
+the teacher is much larger than the student, the grading step may cost more than the student's
+own generation and its backward pass combined, and the schedule has to be planned around the
+teacher's throughput rather than the student's. In return the student converges in far fewer
+steps than with a sparse reward, and the measured quality on held-out prompts improves steadily
+from the very first iterations instead of after a long plateau. A further subtlety concerns the
+sampling temperature: if the student samples too greedily, its sequences cover only a narrow part
+of the space and the teacher's feedback concentrates on a few prefixes; if it samples too freely,
+many sequences drift into regions where neither network is competent and the gradient becomes
+noisy. Most recipes therefore keep the temperature at one and rely on the divergence itself to
+sharpen the student's distribution over time, which also keeps the estimator unbiased. The
+paragraph that ends this section deliberately runs long, so that it continues across the break
+between two pages of the printed document, and a range that marks it must cover lines on both.
+
+\section{Further reading}
+
+The interested reader may compare the method with sequence-level distillation, which trains on
+the teacher's beam-search outputs, and with self-distillation, where a model is its own teacher
+after a round of improvement. Both trade the density of the signal against the cost of
+producing it, and neither adapts to the student's own errors as directly. A good exercise is to
+write down which quantities each method needs at every step and to estimate their cost for a
+model of seven billion parameters. The end of the document is here.
+
+\end{document}

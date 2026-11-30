@@ -190,3 +190,86 @@ def test_the_listed_page_replaces_a_build_inputs_older_copy(tmp_path, monkeypatc
     with pytest.raises(native_renderer.RenderError, match="declared input failed verification"):
         native_renderer._verify_tex_closure(docs, native_renderer.ProjectBuild("docs-example", "example", ()),
             "example.pdf", {"project": "docs-example", "discovery_policy": "tex-closure-v1", "entries": entries})
+
+
+def test_a_default_folder_page_is_a_resource_of_its_notes_pdf(tmp_path, monkeypatch):
+    """24 Nov 2026: a Project's default folder has HTML pages like a docs folder (protocol/html-pages.md 1)."""
+    from thoughts_server import project_configuration as pc
+    from thoughts_server.html_attachments import MANIFEST, attachments
+
+    docs = tmp_path / "docs"
+    owner = pc.default_folder("example")
+    project = docs / owner
+    page = project / "tex/support/html/prompts.html"
+    page.parent.mkdir(parents=True)
+    content = b"<!doctype html><p>GeneralPoints prompts"
+    page.write_bytes(content)
+    path = page.relative_to(docs).as_posix()
+    digest = hashlib.sha256(content).hexdigest()
+    (project / MANIFEST).write_text(json.dumps({"schema_version": 1, "attachments": [
+        {"kind": "html_attachment", "path": path, "sha256": digest, "object": digest, "bytes": len(content)}]}))
+    assert [entry["path"] for entry in attachments(project)] == [path]
+    assert source_resource_kind(path, owner) == "html_attachment"
+    assert source_resource_kind(path, "docs-example") is None
+    monkeypatch.setattr(native_renderer, "_linked_shared_pdfs", lambda *_: [])
+    expectation = {"project": owner, "discovery_policy": "tex-closure-v1", "entries": []}
+    closure = native_renderer._verify_tex_closure(docs, native_renderer.ProjectBuild(owner, "example", ()),
+                                                  "example.pdf", expectation)
+    assert closure["source_resources"] == [{"kind": "html_attachment", "path": path, "sha256": digest, "bytes": len(content)}]
+    output = tmp_path / "bundle"
+    (output / "closures").mkdir(parents=True)
+    (output / "closures/example.pdf.json").write_text(json.dumps(closure))
+    publisher = PhoneSourceBundlePublisher(docs, output, output / "ledger")
+    resources = publisher._document_resources("example.pdf", owner)
+    assert [resource["path"] for resource in normalize_manifest_resources(resources, owner)] == [path]
+    assert (output / "objects" / digest).read_bytes() == content
+
+
+@pytest.mark.parametrize("path", [
+    ".thoughts/projects/" + "0" * 64 + "/default/tex/support/html/../a.html",
+    ".thoughts/projects/" + "0" * 64 + "/default/.git/a.html",
+    ".thoughts/projects/" + "0" * 64 + "/default/a.html",
+    ".thoughts/projects/" + "1" * 64 + "/default/tex/support/html/a.html",
+])
+def test_default_folder_html_stays_inside_its_folder(path):
+    assert source_resource_kind(path, ".thoughts/projects/" + "0" * 64 + "/default") is None
+
+
+def test_a_pdf_carries_the_pages_it_links_and_the_folders_first_carries_all(tmp_path, monkeypatch):
+    """27 Nov 2026: every PDF of a folder carried every page, so one page edit republished all
+    26 notes' packages (~9 MB to each device). A PDF carries the pages it links and the pages
+    those link; the folder's first PDF carries them all, so each page is in some PDF."""
+    from types import SimpleNamespace
+    from pypdf import PdfWriter
+    from pypdf.annotations import Link
+    docs = tmp_path / "docs"
+    html = docs / "docs-example/tex/support/html"
+    html.mkdir(parents=True)
+    page = lambda name: f"docs-example/tex/support/html/{name}"
+    (html / "a.html").write_text('<a href="thoughts-html:docs-example/tex/support/html/b.html#slide=2">b</a>')
+    (html / "b.html").write_text("<p>b</p>")
+    (html / "c.html").write_text("<p>c, linked by no note</p>")
+    writer = PdfWriter()
+    writer.add_blank_page(200, 200)
+    writer.add_annotation(page_number=0, annotation=Link(rect=(10, 10, 100, 30), url="thoughts-html:" + page("a.html")))
+    writer.add_annotation(page_number=0, annotation=Link(rect=(10, 40, 100, 60), url="https://example.org/x.html"))
+    pdf = tmp_path / "note.pdf"
+    with pdf.open("wb") as output:
+        writer.write(output)
+
+    linked = native_renderer._linked_html_pages(pdf, docs, "docs-example")
+    assert linked == {page("a.html"), page("b.html")}
+
+    resources = [{"kind": "html_attachment", "path": page(name), "sha256": name[0] * 64, "bytes": 1} for name in ("a.html", "b.html", "c.html")]
+    resources.append({"kind": "asset", "path": "docs-example/tex/assets/f.pdf", "sha256": "f" * 64, "bytes": 1})
+    closure = {"target": "note.pdf", "source_resources": resources, "closure_sha256": "0" * 64}
+    narrowed = native_renderer._narrow_closure_pages(closure, linked, carries_all=False)
+    assert [resource["path"] for resource in narrowed["source_resources"]] == [page("a.html"), page("b.html"), "docs-example/tex/assets/f.pdf"]
+    payload = {key: value for key, value in narrowed.items() if key != "closure_sha256"}
+    assert narrowed["closure_sha256"] == hashlib.sha256(
+        (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
+    assert native_renderer._narrow_closure_pages(closure, linked, carries_all=True) is closure
+
+    import thoughts_server.project_documents as documents
+    monkeypatch.setattr(documents, "project_documents", lambda *_, **__: [SimpleNamespace(output="example_b.pdf"), SimpleNamespace(output="example_a.pdf")])
+    assert native_renderer._folder_page_carrier(docs, "docs-example") == "example_a.pdf"

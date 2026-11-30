@@ -63,6 +63,7 @@ def test_add_html_page_refuses_bad_requests_and_warns_about_the_network(agent) -
     assert agent.run(add(name="../x"))["error_code"] == "invalid_request"
     assert agent.run(add(name="sub/x"))["error_code"] == "invalid_request"
     assert agent.run({**add(), "folder": ".thoughts"})["error_code"] == "invalid_request"
+    assert agent.run({**add(), "folder": ".thoughts/projects/x/default"})["error_code"] == "invalid_request"
     assert agent.run(add(html="  "))["error_code"] == "invalid_request"
     assert agent.run({**add(), "extra": 1})["error_code"] == "invalid_request"
     unknown = agent.run({**add(), "folder": "docs-unknown"})
@@ -96,6 +97,27 @@ def test_a_page_of_another_folder_is_refused_with_the_page_of_its_own(pages, aut
     assert refused["links"][0]["suggestion"] == "thoughts-html:" + PAGE
 
 
+def test_a_note_of_a_default_folder_links_a_page_of_that_folder(pages, auth_headers, agent) -> None:  # noqa: F811
+    """24 Nov 2026: AgentWritesWeights, a note of its Project's default folder, could not get an HTML page."""
+    from thoughts_server.project_configuration import default_folder
+
+    folder = default_folder("new:concepts")
+    note, page = folder + "/agent_writes_weights.tex", folder + "/tex/support/html/prompts.html"
+    apply_source(pages, auth_headers, 1, note, 0, b"", TEXT.encode())
+    linked = "See \\href{thoughts-html:" + page + "}{the prompts}.\nMore.\n"
+    missing = agent.run(propose(linked, source=note))
+    assert missing["error_code"] == "invalid_link" and missing["links"][0]["reason"] == "html_page_not_found"
+    added = agent.run(add(name="prompts", folder=folder))
+    assert added["accepted"] is True and added["path"] == page, added
+    assert added["link"] == "thoughts-html:" + page
+    # A docs folder's page is not the default folder's: a note's PDF carries only its own folder's pages.
+    assert agent.run(add())["accepted"] is True
+    other = agent.run(propose("\\href{thoughts-html:" + PAGE + "}{curve}\nMore.\n", source=note))
+    assert other["error_code"] == "invalid_link" and other["links"][0]["reason"] == "html_page_other_folder"
+    accepted = agent.run(propose(linked, source=note))
+    assert accepted["accepted"] is True, accepted
+
+
 def test_links_already_in_the_source_are_not_checked(pages, auth_headers, agent) -> None:  # noqa: F811
     text = "\\section{IRT}\n\\href{thoughts-html:" + FOLDER + "/tex/support/html/gone.html}{old}\nMore.\n"
     apply_source(pages, auth_headers, 1, NOTE, 0, b"", text.encode())
@@ -122,3 +144,75 @@ def test_markdown_links_and_unlisted_pages(pages, auth_headers, agent) -> None: 
         session.commit()
     request["request_id"] = str(uuid.uuid4())
     assert agent.run(request)["accepted"] is True
+
+
+# ------------------------------------------------------------------ add-live-page (protocol/html-live-pages.md 5)
+
+def live(name="training-curves", url="http://localhost:18770/", title="Training curves", **values) -> dict:
+    return {"command": "add-live-page", "folder": FOLDER, "name": name, "url": url, "title": title,
+            "request_id": str(uuid.uuid4()), **values}
+
+
+def test_add_live_page_saves_the_stub_and_the_listing_shows_its_address(pages, auth_headers, agent) -> None:  # noqa: F811
+    from thoughts_cli import html_live_pages
+
+    path = FOLDER + "/tex/support/html/training-curves.html"
+    result = agent.run(live())
+    assert result["accepted"] is True and result["state"] == "live_page_saved", result
+    assert (result["path"], result["link"]) == (path, "thoughts-html:" + path)
+    assert result["live_url"] == "http://localhost:18770/" and result["title"] == "Training curves"
+    assert result["latex"] == "\\href{thoughts-html:" + path + "}{<link text>}"
+    # localhost opens only on the machine where it runs: the agent is told.
+    assert [warning["code"] for warning in result["warnings"]] == ["local_address"]
+    stub = html_live_pages.stub("http://localhost:18770/", "Training curves").encode()
+    assert result["sha256"] == hashlib.sha256(stub).hexdigest()
+    listed = pages.get(f"/v1/html-pages?folder={FOLDER}", headers=auth_headers).json()["pages"]
+    assert listed == [{"path": path, "folder": FOLDER, "sha256": result["sha256"], "size_bytes": len(stub),
+                       "live_url": "http://localhost:18770/", "title": "Training curves"}]
+    # The same stub again is done; a public address has no warning.
+    assert agent.run(live())["changed"] is False
+    public = agent.run(live(name="runs", url="https://thoughts.example.org/runs/7?metric=loss"))
+    assert public["accepted"] is True and "warnings" not in public
+
+
+def test_add_live_page_turns_an_embedded_page_into_a_live_one_only_with_replace(pages, auth_headers, agent) -> None:  # noqa: F811
+    embedded = agent.run(add())
+    assert embedded["accepted"] is True
+    exists = agent.run(live(name="irt-middle-slope"))
+    assert exists["error_code"] == "html_page_exists" and exists["current_sha256"] == embedded["sha256"]
+    turned = agent.run(live(name="irt-middle-slope", replace=True, url="http://10.0.0.7:8080/irt"))
+    assert turned["accepted"] is True and turned["replaced"] is True and turned["warnings"][0]["code"] == "local_address"
+    [page] = pages.get("/v1/html-pages", headers=auth_headers).json()["pages"]
+    assert page["path"] == PAGE and page["live_url"] == "http://10.0.0.7:8080/irt"
+    # And back: add-html-page with replace makes it embedded again.
+    back = agent.run(add(replace=True))
+    assert back["accepted"] is True
+    assert "live_url" not in pages.get("/v1/html-pages", headers=auth_headers).json()["pages"][0]
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"url": "ftp://thoughts.example.org/"}, "http or https"),
+    ({"url": "http://alex:pa55word@thoughts.example.org/"}, "no user name or password"),
+    ({"url": "/runs/7"}, "absolute http or https"),
+    ({"url": "http://thoughts.example.org/" + "a" * 2048}, "at most 2048"),
+    ({"title": " "}, "title"),
+    ({"title": "Two\nlines"}, "one line"),
+    ({"html": "<p>"}, "takes folder, name, url, title"),
+    ({"name": "../x"}, "file name"),
+])
+def test_add_live_page_refuses_a_bad_request_before_uploading(pages, auth_headers, agent, change, reason) -> None:  # noqa: F811
+    result = agent.run({**live(), **change})
+    assert result["accepted"] is False and result["error_code"] == "invalid_request", result
+    assert reason in result["message"] and "pa55word" not in result["message"]
+    assert pages.get("/v1/html-pages", headers=auth_headers).json() == {"pages": []}
+
+
+def test_add_live_page_from_the_command_line() -> None:
+    from thoughts_cli import cli
+
+    arguments = cli.parser().parse_args([
+        "add-live-page", "--folder", FOLDER, "--name", "training-curves", "--url", "http://localhost:18770/",
+        "--title", "Training curves", "--replace", "--request-id", "0b6c5b7e-1d2a-4c3b-9f8e-112233445566"])
+    assert cli.request_from_options(arguments) == {
+        "folder": FOLDER, "name": "training-curves", "url": "http://localhost:18770/", "title": "Training curves",
+        "replace": True, "request_id": "0b6c5b7e-1d2a-4c3b-9f8e-112233445566"}

@@ -1111,6 +1111,23 @@ CONNECTED_FOLDER = re.compile(r"docs-[A-Za-z0-9_.-]+")
 DEFAULT_FOLDER = re.compile(r"\.thoughts/projects/[0-9a-f]{64}/(?:default|documents)")
 
 
+def owner_of(path: str) -> str | None:
+    """The source folder of a docs-root path: docs-x, or a Project's default folder; None for no folder."""
+    if not isinstance(path, str):
+        return None
+    parts = path.split("/")
+    if CONNECTED_FOLDER.fullmatch(parts[0]):
+        return parts[0]
+    if len(parts) >= 4 and DEFAULT_FOLDER.fullmatch("/".join(parts[:4])):
+        return "/".join(parts[:4])
+    return None
+
+
+def is_owner(value: Any) -> bool:
+    """Whether the whole string names a source folder (docs-x or .thoughts/projects/<id>/default)."""
+    return isinstance(value, str) and bool(CONNECTED_FOLDER.fullmatch(value) or DEFAULT_FOLDER.fullmatch(value))
+
+
 def owner_relative(path: str) -> str:
     """The path inside its source folder (docs-x/... or a Project's default folder), else the path."""
     parts = path.split("/")

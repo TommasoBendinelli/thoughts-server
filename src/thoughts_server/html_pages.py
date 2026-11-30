@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
-"""A docs folder's interactive HTML pages (protocol/html-pages.md).
+"""A source folder's interactive HTML pages (protocol/html-pages.md).
 
-A page is one self-contained UTF-8 ``.html`` file at ``docs-<folder>/tex/support/html/<name>.html``.
+A page is one self-contained UTF-8 ``.html`` file at ``<folder>/tex/support/html/<name>.html``,
+where the folder is a connected ``docs-*`` folder or a Project's default folder
+(``.thoughts/projects/<id>/default``).
 Its bytes are an object; the folder's list of pages is the HTML attachment manifest
 (``tex/support/thoughts_html_attachments.txt``, html_attachments.MANIFEST), a small canonical
 source every device receives with the folder's other sources. Only the server writes that
@@ -12,25 +14,42 @@ Library Project's revision, so adding a page never makes another device's queued
 change stale.
 
 Pages are never canonical sources (no merges, no source history, up to 100 MB), and they are
-shown only in the sandboxed viewers (``thoughts-html:`` links).
+shown only in the sandboxed viewers (``thoughts-html:`` links). A live page (html_live_pages.py,
+protocol/html-live-pages.md) is a page whose HTML is a stub naming an address readers load; the
+listing says which pages are live and which are snapshots, read from each page's own HTML.
 """
 from __future__ import annotations
 
+import html
 import json
+import mmap
+import os
 import re
+import threading
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 from sqlalchemy import select
 
+from . import html_live_pages
 from .html_attachments import MANIFEST
-from .source_owner import CONNECTED_FOLDER
+from .source_owner import is_owner, owner_of
 from .source_resources import MAX_HTML_BYTES, SHA256_PATTERN, normalize_manifest_resources, validate_html_file
 
 CAPABILITY = "html_pages_v1"
 PAGE_DIRECTORY = "tex/support/html"
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,122}\.html$")
 MAX_CHANGES = 100
+# What each page object's HTML says about it (live, snapshot, title): objects never change, so it
+# is read once.
+_FACTS: OrderedDict[str, dict] = OrderedDict()
+_FACTS_LOCK = threading.Lock()
+_FACTS_LIMIT = 4096
+# A page's title is its first <title> element within this many bytes (the desktop reads its head
+# the same way).
+TITLE_SCAN_BYTES = 256 * 1024
+_TITLE = re.compile(rb"<title(?:\s[^>]*)?>(.*?)(?:</title|$)", re.IGNORECASE | re.DOTALL)
 
 
 class HtmlPageError(ValueError):
@@ -42,14 +61,20 @@ class HtmlPageError(ValueError):
         self.details = details
 
 
+FOLDER_MESSAGE = ("HTML pages belong to a Project's source folder: a docs-* folder or the Project's default "
+                  "folder (.thoughts/projects/<id>/default)")
+
+
 def is_page_path(path: object, folder: str | None = None) -> bool:
-    """``docs-<folder>/tex/support/html/<name>.html`` with a portable file name."""
+    """``<folder>/tex/support/html/<name>.html`` with a portable file name."""
     if not isinstance(path, str):
         return False
-    owner, _, rest = path.partition("/")
-    directory, _, name = rest.rpartition("/")
-    return (CONNECTED_FOLDER.fullmatch(owner) is not None and directory == PAGE_DIRECTORY
-            and NAME.fullmatch(name) is not None and (folder is None or owner == folder))
+    owner = owner_of(path)
+    if owner is None:
+        return False
+    directory, _, name = path[len(owner) + 1:].rpartition("/")
+    return (directory == PAGE_DIRECTORY and NAME.fullmatch(name) is not None
+            and (folder is None or owner == folder))
 
 
 def _manifest_entries(session, store, folder: str) -> list[dict]:
@@ -69,7 +94,7 @@ def _manifest_entries(session, store, folder: str) -> list[dict]:
 
 def listed_page_versions(session, store, folder: str) -> dict[str, str]:
     """path -> sha256 of every page the folder's list names now; empty when it has none or is unreadable."""
-    if not isinstance(folder, str) or not CONNECTED_FOLDER.fullmatch(folder):
+    if not is_owner(folder):
         return {}
     try:
         return {entry["path"]: entry["sha256"] for entry in _manifest_entries(session, store, folder)}
@@ -89,12 +114,75 @@ def publication_lacks_listed_pages(publication, listed: dict[str, str]) -> bool:
         return False
     carried = {resource.get("path"): resource.get("sha256") for resource in resources
                if isinstance(resource, dict) and resource.get("kind") == "html_attachment"}
-    return any(carried.get(path) != digest for path, digest in listed.items())
+    linked = carried_page_set(publication.metadata_json)
+    return any(carried.get(path) != digest for path, digest in listed.items() if linked is None or path in linked)
 
 
-def _record(entry: dict) -> dict:
-    return {"path": entry["path"], "folder": entry["path"].partition("/")[0], "sha256": entry["sha256"],
-            "size_bytes": entry["bytes"]}
+def carried_page_set(metadata) -> set[str] | None:
+    """The pages a PDF carries by its last build: those it links (and the pages they link), or
+    None when it carries every page of its folder (the folder's first PDF, and PDFs built before
+    27 Nov 2026, which carried them all)."""
+    pages = metadata.get("html_pages") if isinstance(metadata, dict) else None
+    if not isinstance(pages, dict) or pages.get("version") != 1 or pages.get("carries_all") is not False:
+        return None
+    linked = pages.get("linked")
+    return {path for path in linked if isinstance(path, str)} if isinstance(linked, list) else None
+
+
+def _mapped(path: Path, read):
+    """``read`` applied to the file's bytes, memory-mapped (a page may have 100 MB)."""
+    with path.open("rb") as handle:
+        if os.fstat(handle.fileno()).st_size == 0:
+            return read(b"")
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return read(data)
+
+
+def page_title(data) -> str | None:
+    """The text of the page's first ``<title>`` (entities decoded, white space collapsed, at most
+    200 characters), or None when it has none; ``data`` is the page's bytes or a memory map of them."""
+    found = _TITLE.search(bytes(data[:TITLE_SCAN_BYTES]))
+    if found is None:
+        return None
+    text = " ".join(html.unescape(found.group(1).decode("utf-8", "replace")).split())
+    return text[:html_live_pages.MAX_TITLE_CHARS].rstrip() or None
+
+
+def _read_facts(data) -> dict:
+    facts = html_live_pages.page_facts(data)
+    title = page_title(data)
+    return {**facts, "title": title} if title else facts
+
+
+def page_facts(store, digest: object) -> dict:
+    """``live_url`` of a live page, ``snapshot_of``/``snapshot_at`` of a snapshot and ``title`` (its
+    first ``<title>``, when it has one), from the page's HTML; ``{}`` for an object the store does
+    not have."""
+    if store is None or not isinstance(digest, str) or not SHA256_PATTERN.fullmatch(digest):
+        return {}
+    with _FACTS_LOCK:
+        if digest in _FACTS:
+            _FACTS.move_to_end(digest)
+            return dict(_FACTS[digest])
+    try:
+        facts = _mapped(store.path(digest), _read_facts)
+    except (OSError, ValueError):
+        return {}
+    with _FACTS_LOCK:
+        _FACTS[digest] = facts
+        while len(_FACTS) > _FACTS_LIMIT:
+            _FACTS.popitem(last=False)
+    return dict(facts)
+
+
+def check_live_page(path: Path) -> None:
+    """Refuse (LivePageError) a page that names a live address but is not a valid stub."""
+    _mapped(path, html_live_pages.check_page)
+
+
+def _record(entry: dict, store=None) -> dict:
+    return {"path": entry["path"], "folder": owner_of(entry["path"]), "sha256": entry["sha256"],
+            "size_bytes": entry["bytes"], **page_facts(store, entry["sha256"])}
 
 
 def _page_folders(session) -> list[str]:
@@ -102,10 +190,10 @@ def _page_folders(session) -> list[str]:
     suffix = "/" + MANIFEST
     rows = session.scalars(select(SourceFile.path).where(SourceFile.path.like("%" + suffix),
                                                          SourceFile.deleted.is_(False)))
-    return sorted({path[:-len(suffix)] for path in rows if CONNECTED_FOLDER.fullmatch(path[:-len(suffix)])})
+    return sorted({path[:-len(suffix)] for path in rows if is_owner(path[:-len(suffix)])})
 
 
-def unlisted_pages(session, folder: str, listed: set[str]) -> list[dict]:
+def unlisted_pages(session, folder: str, listed: set[str], store=None) -> list[dict]:
     """Pages only the folder's latest build inputs carry (a Mac that has not listed them yet).
 
     A Mac uploads every HTML file of a folder's source tree with each PDF's build inputs. Such a
@@ -127,26 +215,30 @@ def unlisted_pages(session, folder: str, listed: set[str]) -> list[dict]:
             record["targets"].append(identity["target"])
     for record in found.values():
         record["targets"].sort()
+        if store is not None:
+            record.update(page_facts(store, record["sha256"]))
     return [found[path] for path in sorted(found)]
 
 
 def list_pages(session, store, folder: str | None = None) -> dict:
     """Every folder's pages, or one folder's together with its unlisted build-input pages."""
-    if folder is not None and not CONNECTED_FOLDER.fullmatch(folder):
-        raise HtmlPageError("invalid_folder", "HTML pages belong to a connected docs-* folder")
+    if folder is not None and not is_owner(folder):
+        raise HtmlPageError("invalid_folder", FOLDER_MESSAGE)
     folders = [folder] if folder is not None else _page_folders(session)
-    pages = [_record(entry) for name in folders for entry in _manifest_entries(session, store, name)
+    pages = [_record(entry, store) for name in folders for entry in _manifest_entries(session, store, name)
              if is_page_path(entry["path"], name)]
     result = {"pages": pages}
     if folder is not None:
-        result["unlisted_pages"] = unlisted_pages(session, folder, {page["path"] for page in pages})
+        result["unlisted_pages"] = unlisted_pages(session, folder, {page["path"] for page in pages}, store)
     return result
 
 
-def _connected_folders(session, store, docs_root: Path) -> set[str]:
-    from .library_projects import catalogue, connected_source_folders
+def _source_folders(session, store, docs_root: Path) -> set[str]:
+    """Every source folder of a Library Project: its connected docs-* folders and its default folder."""
+    from .library_projects import catalogue
     return {entry["path"] for project in catalogue(session, docs_root, store)["projects"]
-            for entry in connected_source_folders(project)}
+            for entry in (project.get("project_configuration") or {}).get("source_folders", [])
+            if isinstance(entry, dict) and is_owner(entry.get("path"))}
 
 
 def _verified_object(session, store, digest: str, path: str) -> int:
@@ -160,6 +252,10 @@ def _verified_object(session, store, digest: str, path: str) -> int:
         validate_html_file(store.path(digest))
     except (ValueError, UnicodeError) as error:
         raise HtmlPageError("invalid_html_page", f"An HTML page must be UTF-8 text: {path}") from error
+    try:
+        check_live_page(store.path(digest))
+    except html_live_pages.LivePageError as error:
+        raise HtmlPageError("invalid_html_page", f"{error} ({path})") from error
     return record.size_bytes
 
 
@@ -178,12 +274,12 @@ def set_pages(session, store, docs_root: Path, request: dict) -> dict:
         operation_id = str(uuid.UUID(str(request.get("operation_id", ""))))
     except ValueError as error:
         raise HtmlPageError("invalid_request", "operation_id must be a UUID") from error
-    if not isinstance(folder, str) or not CONNECTED_FOLDER.fullmatch(folder):
-        raise HtmlPageError("invalid_folder", "HTML pages belong to a connected docs-* folder")
+    if not is_owner(folder):
+        raise HtmlPageError("invalid_folder", FOLDER_MESSAGE)
     if not isinstance(changes, list) or not 0 < len(changes) <= MAX_CHANGES:
         raise HtmlPageError("invalid_request", f"Send between 1 and {MAX_CHANGES} page changes")
-    if folder not in _connected_folders(session, store, docs_root):
-        raise HtmlPageError("invalid_folder", f"{folder} is not a connected source folder of a Library Project")
+    if folder not in _source_folders(session, store, docs_root):
+        raise HtmlPageError("invalid_folder", f"{folder} is not a source folder of a Library Project")
     entries = {entry["path"]: entry for entry in _manifest_entries(session, store, folder)}
     seen: set[str] = set()
     changed: list[str] = []
@@ -221,6 +317,6 @@ def set_pages(session, store, docs_root: Path, request: dict) -> dict:
         content = (json.dumps({"schema_version": 1, "attachments": listed}, sort_keys=True) + "\n").encode()
         _save_source(session, store, docs_root, operation_id, folder + "/" + MANIFEST, content)
         session.commit()
-    pages = [_record(entry) for entry in sorted(entries.values(), key=lambda entry: entry["path"])
+    pages = [_record(entry, store) for entry in sorted(entries.values(), key=lambda entry: entry["path"])
              if is_page_path(entry["path"], folder)]
     return {"folder": folder, "changed": changed, "pages": pages}

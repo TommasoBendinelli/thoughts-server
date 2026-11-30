@@ -9,6 +9,8 @@
     thoughts-cli create-document --project Ideas --name "Attention" --filename notes/attention.md \\
         --content-file attention.md --conversation-id ... --request-id ...
     thoughts-cli publish-build-inputs --document-id ... --publish --request-id ...
+    thoughts-cli add-document --project ETH --source "docs-x/markdown/source/slides/2026.11.26 Update.md" \\
+        --request-id ...
     thoughts-cli create-review-card --source ... --expected-source-sha256 ... --start-line 12 --end-line 15 \\
         --question "What is ...?" --due-at 2026-11-05T09:00:00+01:00 --request-id ...
     thoughts-cli create-review-card --source ... --expected-source-sha256 ... --section-line 16 \\
@@ -23,11 +25,17 @@
     thoughts-cli cancel-pending-card-move --pending-move-id ...
     thoughts-cli add-html-page --folder docs-concepts-a6fe5d --name irt-middle-slope \\
         --html-file page.html --request-id ...
+    thoughts-cli add-live-page --folder docs-concepts-a6fe5d --name training-curves \\
+        --url http://localhost:8000/ --title "Training curves" --request-id ...
     thoughts-cli move-pdf --pdf Example_Paper_ebe6aaf90a9e --project MethodsComparison --request-id ...
     thoughts-cli build-status --document "SFT Memorizes, RL Generalizes (notes)"
     thoughts-cli create-project --name math --request-id ...
     thoughts-cli add-source-folder --project math --request-id ...
     thoughts-cli move-document --document "powers of ten" --project math --dry-run --request-id ...
+    thoughts-cli add-reading-overlay --pdf Example_Paper_ebe6aaf90a9e --title "What to read" \
+        --summary "..." --label "Study" --conversation-id ... --marks marks.json
+    thoughts-cli reading-overlays --pdf Example_Paper_ebe6aaf90a9e
+    thoughts-cli remove-reading-overlay 0190a000-0000-7000-8000-00000000000b
 
 Requests and results are thoughtsctl's (one JSON object on stdin without a
 command field, one JSON result on stdout); the request fields can also be given
@@ -55,9 +63,11 @@ from .card_passage_moves import MOVE_CARD_PASSAGE
 from .card_pending_moves import CANCEL_PENDING_CARD_MOVE, PENDING_CARD_MOVES
 from .client import ThoughtsClient, error_body
 from .documents import CREATE_DOCUMENT, MAX_CONTENT_BYTES
-from .html_pages import ADD_HTML_PAGE, MAX_PAGE_BYTES
+from .existing_documents import ADD_DOCUMENT
+from .html_pages import ADD_HTML_PAGE, ADD_LIVE_PAGE, MAX_PAGE_BYTES
 from .pdf_moves import MOVE_PDF
 from .project_folders import ADD_SOURCE_FOLDER, CREATE_PROJECT, MOVE_DOCUMENT
+from .reading_overlays import ADD_READING_OVERLAY, READING_OVERLAYS, REMOVE_READING_OVERLAY
 from .review_cards import CREATE_REVIEW_CARD, MOVE_REVIEW_CARD
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
@@ -65,10 +75,10 @@ MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_DOCUMENT_REQUEST_BYTES = 6 * MAX_CONTENT_BYTES + 64 * 1024
 MAX_PAGE_REQUEST_BYTES = 6 * MAX_PAGE_BYTES + 64 * 1024
 READ = "read-source"
-COMMANDS = (READ, CREATE, CREATE_BATCH, REVISE, REMOVE, CREATE_DOCUMENT, PUBLISH_BUILD_INPUTS,
-            CREATE_REVIEW_CARD, MOVE_REVIEW_CARD, MERGE_REVIEW_CARDS, ADD_HTML_PAGE, MOVE_PDF, BUILD_STATUS,
-            PENDING_CARD_MOVES, CANCEL_PENDING_CARD_MOVE, MOVE_CARD_PASSAGE, CREATE_PROJECT, ADD_SOURCE_FOLDER,
-            MOVE_DOCUMENT)
+COMMANDS = (READ, CREATE, CREATE_BATCH, REVISE, REMOVE, CREATE_DOCUMENT, ADD_DOCUMENT, PUBLISH_BUILD_INPUTS,
+            CREATE_REVIEW_CARD, MOVE_REVIEW_CARD, MERGE_REVIEW_CARDS, ADD_HTML_PAGE, ADD_LIVE_PAGE, MOVE_PDF,
+            BUILD_STATUS, PENDING_CARD_MOVES, CANCEL_PENDING_CARD_MOVE, MOVE_CARD_PASSAGE, CREATE_PROJECT,
+            ADD_SOURCE_FOLDER, MOVE_DOCUMENT, ADD_READING_OVERLAY, READING_OVERLAYS, REMOVE_READING_OVERLAY)
 
 
 def exit_code(result: dict[str, Any]) -> int:
@@ -150,6 +160,13 @@ def parser() -> argparse.ArgumentParser:
     document.add_argument("--content-file", type=Path, help="Read the content from a file (exact bytes, UTF-8).")
     document.add_argument("--conversation-id")
     document.add_argument("--request-id")
+    existing = commands.add_parser(ADD_DOCUMENT, help="Make an existing Markdown or LaTeX file of a Project's folder "
+                                                     "one of its documents, as ticking it in Manage documents does.")
+    existing.add_argument("--project", help="The Project's id or exact name.")
+    existing.add_argument("--source", help="The file's path in the Library (docs-x/... or the default folder's).")
+    existing.add_argument("--name", help="Its title in the Library (default: the file's name).")
+    existing.add_argument("--conversation-id")
+    existing.add_argument("--request-id")
     inputs = commands.add_parser(PUBLISH_BUILD_INPUTS, help="Publish the build inputs of a note's PDF, as the Mac "
                                                            "does, so the server can build a note created elsewhere.")
     inputs.add_argument("--document-id", help="The document's id (as list_documents or create-document gives it).")
@@ -221,6 +238,14 @@ def parser() -> argparse.ArgumentParser:
     page.add_argument("--html-file", type=Path, help="The page (exact bytes, UTF-8).")
     page.add_argument("--replace", action="store_true", default=None, help="Replace an existing page of that name.")
     page.add_argument("--request-id")
+    live = commands.add_parser(ADD_LIVE_PAGE, help="Register a live page of a docs folder: a stub naming an http or "
+                                                  "https address that readers load, so the page stays current.")
+    live.add_argument("--folder", help="The docs-* source folder.")
+    live.add_argument("--name", help="The page's file name (.html is added).")
+    live.add_argument("--url", help="The page's address (no user name, password or other secret in it).")
+    live.add_argument("--title", help="The page's name in lists and tabs.")
+    live.add_argument("--replace", action="store_true", default=None, help="Replace an existing page of that name.")
+    live.add_argument("--request-id")
     move = commands.add_parser(MOVE_PDF, help="Move an imported PDF to another Library Project (with its review "
                                               "cards); links to it keep working.")
     move.add_argument("--pdf", help="The PDF's document id, Library filename or name.")
@@ -247,6 +272,25 @@ def parser() -> argparse.ArgumentParser:
     note.add_argument("--destination-path", help="Its path in the destination folder (default: the same).")
     note.add_argument("--dry-run", action="store_true", default=None, help="Show the plan without moving.")
     note.add_argument("--request-id")
+    overlay = commands.add_parser(ADD_READING_OVERLAY, help="Lay a reading guide over a Library PDF: marks (read, "
+                                                           "skim, skip, note) with comments, placed by the server.")
+    overlay.add_argument("--pdf", help="The PDF's Library filename (.pdf optional) or document id.")
+    overlay.add_argument("--title", help="The overlay's title (one line, at most 120 characters).")
+    overlay.add_argument("--summary", help="The overall advice, shown above the marks.")
+    overlay.add_argument("--marks", dest="marks_file", help="A JSON file with the marks (an array, or {\"marks\": "
+                                                            "[...]}); - reads them from stdin.")
+    overlay.add_argument("--replace", dest="replace_overlay_id", help="Rewrite this earlier overlay of the PDF.")
+    overlay.add_argument("--agent", help="The agent: claude (default), codex, ...")
+    overlay.add_argument("--label", help="The name the user knows the agent by, e.g. the session's name.")
+    overlay.add_argument("--conversation-id")
+    overlay.add_argument("--conversation-url")
+    overlay.add_argument("--request-id", help="Retry with the same request_id answers the first result (24 h).")
+    overlays = commands.add_parser(READING_OVERLAYS, help="The reading overlays of a Library PDF, newest first "
+                                                          "(reads only).")
+    overlays.add_argument("--pdf", help="The PDF's Library filename (.pdf optional) or document id.")
+    overlays.add_argument("--include-deleted", action="store_true", default=None)
+    unlay = commands.add_parser(REMOVE_READING_OVERLAY, help="Delete a reading overlay (a tombstone).")
+    unlay.add_argument("overlay_id", nargs="?", help="The overlay's UUID.")
     return root
 
 
@@ -260,7 +304,9 @@ FIELD_OPTIONS = {
     "document": "document", "card_ids": "card_ids", "keep_card_id": "keep_card_id",
     "pending_move_id": "pending_move_id", "state": "state", "line": "line", "source_folder": "source_folder",
     "folder_name": "folder_name", "destination_path": "destination_path", "dry_run": "dry_run", "kind": "kind",
-    "section_line": "section_line", "section_heading": "section_heading",
+    "section_line": "section_line", "section_heading": "section_heading", "url": "url", "title": "title",
+    "summary": "summary", "replace_overlay_id": "replace_overlay_id", "agent": "agent", "label": "label",
+    "include_deleted": "include_deleted", "overlay_id": "overlay_id",
 }
 FILE_OPTIONS = {"replacement_file": "replacement", "explanation_file": "explanation", "proposals_file": "proposals",
                 "content_file": "content", "html_file": "html"}
@@ -293,6 +339,15 @@ def request_from_options(arguments: argparse.Namespace) -> dict[str, Any] | None
                 raise UsageError(f"{location} is not JSON: {error}") from None
         else:
             request[field] = data
+    marks = getattr(arguments, "marks_file", None)
+    if marks is not None:
+        try:
+            data = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1) if marks == "-" else Path(marks).read_bytes()
+            if len(data) > MAX_REQUEST_BYTES:
+                raise UsageError(f"the marks are larger than {MAX_REQUEST_BYTES // (1024 * 1024)} MiB")
+            request["marks"] = json.loads(data.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise UsageError(f"cannot read the marks from {marks}: {error}") from None
     return request or None
 
 

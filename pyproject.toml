@@ -14,7 +14,10 @@ license = { text = "GPL-2.0-or-later" }
 authors = [{ name = "Tommaso Bendinelli" }]
 dependencies = [
   "alembic>=1.14,<2",
-  # RS256 signatures of the FCM service account's OAuth assertions (push.py).
+  # Server agents (protocol/server-agents.md): the Claude API with each person's own key.
+  "anthropic>=2.14,<3",
+  # RS256 signatures of the FCM service account's OAuth assertions (push.py); AES-GCM sealing of the server
+  # agents' API keys (server_agents/keys.py).
   "cryptography>=42,<51",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
@@ -53,6 +56,10 @@ thoughts-render-markdown = "thoughts_server.markdown_renderer:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/thoughts_server"]
+
+# Server agents write proposals and review cards with thoughts-cli (src/thoughts_server/server_agents/cli_client.py).
+[tool.hatch.build.targets.wheel.force-include]
+"clients/thoughts-cli/thoughts_cli" = "thoughts_cli"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

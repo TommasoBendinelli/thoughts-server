@@ -93,20 +93,26 @@ def _frozen_review_card_ids(session: Session, card_ids: set[str] | None = None) 
     events: a card is deleted or retired by events that name it, so the events of
     every other card of the Library (most of the review history) are not read.
     """
-    from .review_retirement import retired_review_card_ids, retired_review_cards
-    if card_ids is None or len(card_ids) > _FROZEN_CARD_FILTER_LIMIT:
-        return _deleted_review_card_ids(session) | set(retired_review_card_ids(session))
-    wanted = sorted(card_ids)
-    payloads = [
-        row.payload
-        for start in range(0, len(wanted), 500)
-        for row in session.scalars(select(Entity).where(
-            Entity.entity_type == "review_event", Entity.deleted.is_(False),
-            Entity.payload["card_id"].as_string().in_(wanted[start:start + 500]),
-        ))
-        if isinstance(row.payload, dict)
-    ]
+    from .review_retirement import retired_review_cards
+    payloads = _review_event_payloads(session, card_ids)
     return _deliberately_deleted_card_ids(payloads) | set(retired_review_cards(payloads))
+
+
+def _review_event_payloads(session: Session, card_ids: set[str] | None = None) -> list[dict]:
+    """The review events naming ``card_ids`` (all of the Library's above the filter limit)."""
+    events = (Entity.entity_type == "review_event", Entity.deleted.is_(False))
+    if card_ids is None or len(card_ids) > _FROZEN_CARD_FILTER_LIMIT:
+        rows = session.scalars(select(Entity).where(*events))
+    else:
+        wanted = sorted(card_ids)
+        rows = (
+            row
+            for start in range(0, len(wanted), 500)
+            for row in session.scalars(select(Entity).where(
+                *events, Entity.payload["card_id"].as_string().in_(wanted[start:start + 500]),
+            ))
+        )
+    return [row.payload for row in rows if isinstance(row.payload, dict)]
 
 
 def _timestamp() -> str:
@@ -735,8 +741,13 @@ def project_review_anchors_for_publication(
     card_ids: set[str] | None = None,
     metadata_only: bool = False,
     previous_source_manifest: dict | None = None,
+    check_passages: bool = True,
 ) -> dict[str, int]:
-    """Project durable source markers onto a publication without an agent call."""
+    """Project durable source markers onto a publication without an agent call.
+
+    With ``check_passages`` (and a store, on a full pass) Thoughts also retires the cards whose
+    whole passage was removed and restores those whose passage is back (review_passage_check.py).
+    """
 
     if not filename.lower().endswith(".pdf") or not SHA256_RE.fullmatch(target_pdf_sha256):
         return {"ready": 0, "needs_attention": 0, "unchanged": 0}
@@ -774,7 +785,20 @@ def project_review_anchors_for_publication(
     if not entities:
         # A PDF without cards: nothing to place and nothing more to read.
         return counts
-    deleted_card_ids = _frozen_review_card_ids(session, {entity.entity_id for entity in entities})
+    from .review_retirement import retired_review_cards
+    event_payloads = _review_event_payloads(session, {entity.entity_id for entity in entities})
+    retired_cards = retired_review_cards(event_payloads)
+    deleted_card_ids = _deliberately_deleted_card_ids(event_payloads) | set(retired_cards)
+    passages = None
+    if check_passages and store is not None and not metadata_only and not pdf_only_only:
+        from .review_passage_check import PassageCheck
+        passages = PassageCheck(session, store, filename, target_pdf_sha256, source_manifest, event_payloads)
+        # A card Thoughts retired because its passage was removed, whose passage is back, is
+        # restored here and placed by the loop below like any active card.
+        deleted_card_ids -= passages.restore_returned(
+            [entity for entity in entities if card_ids is None or entity.entity_id in card_ids],
+            retired_cards,
+        )
     pdf_reader = None
     for entity in entities:
         if card_ids is not None and entity.entity_id not in card_ids:
@@ -1048,6 +1072,9 @@ def project_review_anchors_for_publication(
             if unsupported is not None:
                 payload["reanchor"]["error_code"] = "review_card_latex_unsupported"
                 payload["reanchor"]["unsupported_commands"] = unsupported
+            if passages is not None and same_document and not fingerprint_error and source_anchor_v2:
+                # Its whole passage may have been removed: retired after the loop if so.
+                passages.consider_removal(entity.entity_id, source_anchor, entity.payload)
             counts["needs_attention"] += 1
             job_state = "needs_attention"
 
@@ -1077,16 +1104,19 @@ def project_review_anchors_for_publication(
             )
             .values(status=job_state, updated_at=utc_now(), completed_at=utc_now())
         )
+    if passages is not None:
+        passages.retire_removed()
     session.flush()
     return counts
 
 
 def project_updated_source_cards(session: Session, store: ObjectStore, card_ids: set[str], *,
-                                 source_anchored_only: bool = True) -> None:
+                                 source_anchored_only: bool = True, check_passages: bool = True) -> None:
     """Recheck accepted client anchors against existing verified publication evidence.
 
     With ``source_anchored_only`` False every card of ``card_ids`` is placed on its
     document's current publication as a build places it (a restored card).
+    ``check_passages`` False leaves out the automatic retire and restore.
     """
     if not card_ids:
         return
@@ -1123,7 +1153,7 @@ def project_updated_source_cards(session: Session, store: ObjectStore, card_ids:
             continue
         project_review_anchors_for_publication(
             session, publication.filename, publication.object_sha256, manifest,
-            store=store, card_ids=card_ids,
+            store=store, card_ids=card_ids, check_passages=check_passages,
         )
 
 
@@ -1133,11 +1163,14 @@ def place_restored_cards(session: Session, store: ObjectStore | None, card_ids: 
     While retired a card kept the placement it had when it was retired; restoring it
     takes the same path as a new build: its source markers, or its PDF evidence,
     projected onto the current publication.
+
+    The user restored it: a card whose passage is gone is placed nowhere and shown as
+    needing attention, never retired again here (protocol/review-card-retire.md section 9).
     """
     from .review_retirement import retired_review_card_ids
     active = {card_id for card_id in card_ids if isinstance(card_id, str)} - set(retired_review_card_ids(session))
     if store is not None and active:
-        project_updated_source_cards(session, store, active, source_anchored_only=False)
+        project_updated_source_cards(session, store, active, source_anchored_only=False, check_passages=False)
 
 
 def backfill_review_page_identities(session: Session, store: ObjectStore, *, commit: bool = False) -> dict:

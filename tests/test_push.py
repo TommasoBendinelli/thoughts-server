@@ -734,3 +734,14 @@ def test_migration_0033_adds_and_drops_the_registration_table(tmp_path, monkeypa
             )
     finally:
         engine.dispose()
+
+
+def test_a_mark_note_pings_nobody(push_client, google):
+    # A reading overlay mark's note (origin.kind overlay_mark) is in no inbox: nothing to tell the phone.
+    register(push_client, PHONE, PHONE_TOKEN)
+    send_note(push_client, MAC, origin={"kind": "overlay_mark", "conversation_id": "0869460d-c4de-4980-b729-7985ade420a4"})
+    settle(push_client)
+    assert google.to(PHONE_TOKEN) == []
+    send_note(push_client, MAC)
+    settle(push_client)
+    assert len(google.to(PHONE_TOKEN)) == 1

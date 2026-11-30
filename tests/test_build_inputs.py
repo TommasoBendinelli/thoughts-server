@@ -567,3 +567,153 @@ def test_library_sources_list_html_under_source_folder_rules(tmp_path):
     assert "tex/source/plot.html" in listed
     assert "tex/source/main.tex" in listed
     assert not {"tex/source/private/hidden.html", "tex/source/build/output.html"} & listed
+
+
+def _set_source(settings, path: str, text: str) -> None:
+    from thoughts_server.models import SourceFile
+
+    database = Database(settings.database_url)
+    store = ObjectStore(settings.object_root)
+    with database.session_factory() as session:
+        stored = store.put_bytes(session, text.encode(), "text/markdown; charset=utf-8")
+        row = session.get(SourceFile, path)
+        if row is None:
+            session.add(SourceFile(path=path, revision=1, sha256=stored.sha256, object_sha256=stored.sha256,
+                                   operation_id="op-" + stored.sha256[:8], deleted=False))
+        else:
+            row.revision += 1
+            row.sha256 = row.object_sha256 = stored.sha256
+        session.commit()
+    database.close()
+
+
+def test_a_device_that_has_not_downloaded_the_inputs_does_not_empty_the_list(client, auth_headers, settings):
+    """24 Nov 2026: a computer signed in for the first time listed no inputs for every PDF, and the PDFs
+    stopped building. Inputs the sources still name stay in the newest list; the device gets its own list."""
+    from thoughts_server.build_inputs import latest_build_input_snapshot
+
+    _add_publications(settings, ("notes.pdf", "docs-notes"))
+    _set_source(settings, "docs-notes/markdown/source/notes.md", "# Notes\n\n![Plot](figures/plot-a.png)\n")
+    figures = {}
+    for name in ("plot-a.png", "plot-b.png"):
+        content = f"\x89PNG {name}".encode()
+        digest = hashlib.sha256(content).hexdigest()
+        uploaded = client.post("/v1/objects", headers={**auth_headers, "X-Content-SHA256": digest, "Content-Type": "image/png"},
+                               content=content)
+        assert uploaded.status_code == 200, uploaded.text
+        figures[name] = {"path": f"docs-notes/markdown/source/figures/{name}", "sha256": digest,
+                         "size_bytes": len(content), "media_type": "image/png", "role": "asset"}
+
+    def register(*names):
+        response = client.post("/v1/build-input-snapshots", headers=auth_headers, json={
+            "schema_version": 3, "target": "notes.pdf", "project": "docs-notes", "discovery_policy": "source-closure-v2",
+            "entries": [figures[name] for name in names]})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def newest() -> list[str]:
+        database = Database(settings.database_url)
+        with database.session_factory() as session:
+            paths = sorted(entry["path"].rsplit("/", 1)[1] for entry in latest_build_input_snapshot(session, "notes.pdf").entries_json)
+        database.close()
+        return paths
+
+    register("plot-a.png", "plot-b.png")
+    assert newest() == ["plot-a.png", "plot-b.png"]
+    # A new device with no figures yet: it gets its empty list back, but plot-a.png, which notes.md uses,
+    # stays in the list builds use. plot-b.png, which no source names, is left out as asked.
+    empty = register()
+    assert empty["entries"] == []
+    assert newest() == ["plot-a.png"]
+    # A real removal (the source no longer uses it) goes through.
+    _set_source(settings, "docs-notes/markdown/source/notes.md", "# Notes\n\nNo figure now.\n")
+    register()
+    assert newest() == []
+
+
+def test_pages_a_pdf_does_not_carry_are_not_added_back(client, auth_headers, settings, monkeypatch):
+    """30 Nov 2026: the Mac lists only the HTML pages a PDF carries, and the server added the folder's other
+    pages back because other notes name them. The newest list never matched the Mac's, so the Mac sent
+    every list again on each Sync (~1 s each). A page the PDF's last build carries, and a figure, are still
+    kept for a device that has not downloaded them."""
+    from thoughts_server import build_inputs
+    from thoughts_server.build_inputs import latest_build_input_snapshot
+
+    _add_publications(settings, ("notes.pdf", "docs-notes"))
+    _set_source(settings, "docs-notes/tex/source/notes.tex",
+                "\\includegraphics{plot.png} \\href{thoughts-html:docs-notes/tex/support/html/chart.html}{chart}\n")
+    _set_source(settings, "docs-notes/tex/source/other.tex",
+                "\\href{thoughts-html:docs-notes/tex/support/html/other-page.html}{other}\n")
+    database = Database(settings.database_url)
+    with database.session_factory() as session:
+        publication = session.get(Publication, "notes.pdf")
+        publication.metadata_json = {**publication.metadata_json, "html_pages": {
+            "version": 1, "carries_all": False, "linked": ["docs-notes/tex/support/html/chart.html"]}}
+        session.commit()
+    database.close()
+    inputs = {}
+    for path, media_type, content in (
+        ("docs-notes/tex/assets/plot.png", "image/png", b"\x89PNG plot"),
+        ("docs-notes/tex/support/html/chart.html", "text/html", b"<!doctype html><p>Chart</p>\n"),
+        ("docs-notes/tex/support/html/other-page.html", "text/html", b"<!doctype html><p>Other</p>\n"),
+    ):
+        digest = hashlib.sha256(content).hexdigest()
+        uploaded = client.post("/v1/objects", headers={**auth_headers, "X-Content-SHA256": digest, "Content-Type": media_type},
+                               content=content)
+        assert uploaded.status_code == 200, uploaded.text
+        inputs[path.rsplit("/", 1)[1]] = {"path": path, "sha256": digest, "size_bytes": len(content),
+                                          "media_type": media_type, "role": "asset"}
+
+    def register(*names):
+        response = client.post("/v1/build-input-snapshots", headers=auth_headers, json={
+            "schema_version": 3, "target": "notes.pdf", "project": "docs-notes", "discovery_policy": "source-closure-v2",
+            "entries": [inputs[name] for name in names]})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def newest() -> tuple[str, list[str]]:
+        database = Database(settings.database_url)
+        with database.session_factory() as session:
+            snapshot = latest_build_input_snapshot(session, "notes.pdf")
+            found = snapshot.sha256, sorted(entry["path"].rsplit("/", 1)[1] for entry in snapshot.entries_json)
+        database.close()
+        return found
+
+    reads = []
+    names_in_sources = build_inputs._names_in_sources
+    monkeypatch.setattr(build_inputs, "_names_in_sources", lambda *args: reads.append(args) or names_in_sources(*args))
+
+    # The list the server made before: every page of the folder.
+    register("plot.png", "chart.html", "other-page.html")
+    # The Mac's list with the page this PDF carries: it becomes the newest as sent, without reading the sources.
+    mine = register("plot.png", "chart.html")
+    assert newest() == (mine["sha256"], ["chart.html", "plot.png"])
+    assert reads == []
+    # Sent again on the next Sync, it matches: nothing changes.
+    assert register("plot.png", "chart.html")["sha256"] == mine["sha256"]
+    assert newest() == (mine["sha256"], ["chart.html", "plot.png"])
+    assert reads == []
+    # A device that has not downloaded anything yet: the figure and the carried page stay.
+    register()
+    assert newest()[1] == ["chart.html", "plot.png"]
+
+    def built(**metadata):
+        database = Database(settings.database_url)
+        with database.session_factory() as session:
+            publication = session.get(Publication, "notes.pdf")
+            publication.metadata_json = {"kind": "source_linked", "project": "docs-notes", **metadata}
+            session.commit()
+        database.close()
+
+    # Built before 27 Nov 2026, the PDF carried every page whatever it linked: its record protects no page.
+    built(source_resources=[{"kind": "html_attachment", "path": inputs[name]["path"]}
+                            for name in ("chart.html", "other-page.html")])
+    register("plot.png", "chart.html", "other-page.html")
+    assert newest()[1] == ["chart.html", "other-page.html", "plot.png"]
+    mine = register("plot.png", "chart.html")
+    assert newest() == (mine["sha256"], ["chart.html", "plot.png"])
+    # The folder's first PDF carries every page: they all stay for a device without them.
+    built(html_pages={"version": 1, "carries_all": True, "linked": []})
+    register("plot.png", "chart.html", "other-page.html")
+    register("plot.png")
+    assert newest()[1] == ["chart.html", "other-page.html", "plot.png"]

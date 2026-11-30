@@ -174,3 +174,12 @@ def test_strict_gate_allows_unlocated_pending_proposals_and_refuses_old_exact_ev
     assert strict_gate_failures([pending, stale, deleted]) == [
         "comment:old: compiler placement evidence is required",
     ]
+
+
+def test_a_location_says_whether_its_proposal_word_changed_only_when_known():
+    from thoughts_server.review_correspondence import ReviewPdfLocation
+
+    changed = ReviewPdfLocation.model_validate({**exact_location(), "changed": True}).model_dump(mode="json")
+    assert changed["changed"] is True
+    unknown = ReviewPdfLocation.model_validate(exact_location()).model_dump(mode="json")
+    assert "changed" not in unknown and unknown == exact_location() | {"duplicate": False, "proof": unknown["proof"]}

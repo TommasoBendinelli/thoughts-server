@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
-"""A docs folder's HTML pages (protocol/html-pages.md): GET/POST /v1/html-pages."""
+"""A source folder's HTML pages (protocol/html-pages.md): GET/POST /v1/html-pages."""
 from __future__ import annotations
 
 import hashlib
@@ -71,7 +71,7 @@ def test_a_page_is_added_listed_and_reaches_the_folder(pages, auth_headers, sett
     digest = upload(pages, auth_headers)
     response = change(pages, auth_headers, (PAGE, digest, None))
     assert response.status_code == 200, response.text
-    record = {"path": PAGE, "folder": FOLDER, "sha256": digest, "size_bytes": len(HTML)}
+    record = {"path": PAGE, "folder": FOLDER, "sha256": digest, "size_bytes": len(HTML), "title": "IRT"}
     assert response.json() == {"folder": FOLDER, "changed": [PAGE], "pages": [record]}
     assert pages.get("/v1/html-pages", headers=auth_headers).json() == {"pages": [record]}
     assert pages.get(f"/v1/html-pages?folder={FOLDER}", headers=auth_headers).json() == {
@@ -176,7 +176,7 @@ def test_pages_only_build_inputs_carry_are_listed_as_unlisted(pages, auth_header
     listed = pages.get(f"/v1/html-pages?folder={FOLDER}", headers=auth_headers).json()
     assert listed["pages"] == []
     assert listed["unlisted_pages"] == [{"path": old, "folder": FOLDER, "sha256": sha(HTML), "size_bytes": len(HTML),
-                                         "targets": ["concepts.pdf", "concepts_irt.pdf"]}]
+                                         "targets": ["concepts.pdf", "concepts_irt.pdf"], "title": "IRT"}]
     assert pages.get("/v1/html-pages?folder=..", headers=auth_headers).status_code == 422
     # Once listed it is a page like any other.
     assert change(pages, auth_headers, (old, sha(HTML), None)).status_code == 200
@@ -187,7 +187,50 @@ def test_pages_only_build_inputs_carry_are_listed_as_unlisted(pages, auth_header
 def test_page_paths() -> None:
     assert is_page_path(PAGE) and is_page_path(PAGE, FOLDER) and not is_page_path(PAGE, "docs-other")
     assert not is_page_path(FOLDER + "/tex/support/html/" + "a" * 124 + ".html")
-    assert not is_page_path(".thoughts/projects/" + "0" * 64 + "/default/tex/support/html/a.html")
+    default = ".thoughts/projects/" + "0" * 64 + "/default"
+    assert is_page_path(default + "/tex/support/html/a.html", default)
+    assert not is_page_path(default + "/tex/support/html/a.html", FOLDER)
+    assert not is_page_path(".thoughts/projects/0/default/tex/support/html/a.html")
+    assert not is_page_path(default + "/tex/support/html/.a.html")
+    assert not is_page_path(".thoughts/tex/support/html/a.html")
+
+
+def test_a_projects_default_folder_has_pages_too(pages, auth_headers, settings, tmp_path) -> None:
+    """24 Nov 2026: AgentWritesWeights sits in its Project's default folder, and the GeneralPoints prompts
+    page could not be added there ("only docs-* folders have HTML pages")."""
+    from thoughts_server.html_attachments import is_attachment_path
+    from thoughts_server.project_configuration import default_folder
+    from thoughts_server.source_resources import is_html_source_path, source_resource_kind
+
+    default = default_folder("new:concepts")
+    page = default + "/tex/support/html/prompts.html"
+    digest = upload(pages, auth_headers)
+    added = change(pages, auth_headers, (page, digest, None), folder=default)
+    assert added.status_code == 200, added.text
+    record = {"path": page, "folder": default, "sha256": digest, "size_bytes": len(HTML), "title": "IRT"}
+    assert added.json() == {"folder": default, "changed": [page], "pages": [record]}
+    assert pages.get("/v1/html-pages?folder=" + default, headers=auth_headers).json() == {
+        "pages": [record], "unlisted_pages": []}
+    assert record in pages.get("/v1/html-pages", headers=auth_headers).json()["pages"]
+    # The list is a source of the default folder that every device receives; the page is not one.
+    listed = {item["path"] for item in pages.get("/v1/sources", headers=auth_headers).json()["sources"]}
+    assert default + "/" + MANIFEST in listed and page not in listed
+    assert attachments(settings.worktree_root / default)[0]["path"] == page
+    # Builds of the folder's notes carry it like a docs folder's page.
+    workspace = tmp_path / "render"
+    (workspace / default / "tex/support").mkdir(parents=True)
+    (workspace / default / MANIFEST).write_bytes((settings.worktree_root / default / MANIFEST).read_bytes())
+    materialize(pages.app.state.object_store, workspace, default)
+    assert (workspace / page).read_bytes() == HTML
+    assert is_html_source_path(page, default) and source_resource_kind(page, default) == "html_attachment"
+    assert is_attachment_path(page) and not is_html_source_path(page, FOLDER)
+    # A page of the folder only: another folder's path, or a default folder no Project has, is refused.
+    other = change(pages, auth_headers, (PAGE, digest, None), folder=default)
+    assert other.status_code == 422 and other.json()["error_code"] == "invalid_html_page_path"
+    stranger = ".thoughts/projects/" + "f" * 64 + "/default"
+    unknown = change(pages, auth_headers, (stranger + "/tex/support/html/a.html", digest, None), folder=stranger)
+    assert unknown.status_code == 422 and unknown.json()["error_code"] == "invalid_folder"
+    assert pages.get("/v1/html-pages?folder=.thoughts/x", headers=auth_headers).status_code == 422
 
 
 def test_a_pdf_without_the_listed_version_of_a_page_is_out_of_date(pages, auth_headers) -> None:
@@ -221,3 +264,27 @@ def test_a_pdf_without_the_listed_version_of_a_page_is_out_of_date(pages, auth_h
     # A publication built before resources were recorded is never judged; extra unlisted pages are fine.
     assert not publication_lacks_listed_pages(SimpleNamespace(metadata_json={}), {PAGE: new})
     assert not publication_lacks_listed_pages(built_with((PAGE, new), (FOLDER + "/tex/support/html/x.html", old)), {PAGE: new})
+
+
+def test_a_pdf_that_carries_the_pages_it_links_is_judged_by_those_pages():
+    """A PDF that carries only the pages it links is out of date for those pages; another page of
+    its folder, or a change of the page list, is no change for it (27 Nov 2026)."""
+    from types import SimpleNamespace
+    from thoughts_server.html_pages import carried_page_set, publication_lacks_listed_pages
+    from thoughts_server.source_resources import source_change_affects_publication
+    linked, other = "docs-x/tex/support/html/linked.html", "docs-x/tex/support/html/other.html"
+    metadata = {"source_resources": [{"kind": "html_attachment", "path": linked, "sha256": "a" * 64}],
+                "html_pages": {"version": 1, "carries_all": False, "linked": [linked]},
+                "compiler_dependencies": {"version": 1, "paths": ["docs-x/tex/source/note.tex"]}}
+    note = SimpleNamespace(metadata_json=metadata)
+    assert carried_page_set(metadata) == {linked}
+    assert not publication_lacks_listed_pages(note, {linked: "a" * 64, other: "b" * 64})
+    assert publication_lacks_listed_pages(note, {linked: "c" * 64, other: "b" * 64})
+    assert not source_change_affects_publication("docs-x/tex/support/thoughts_html_attachments.txt", project="docs-x",
+                                                 metadata=metadata, known_projects={"docs-x"}, existed_at_build=True)
+    # The folder's first PDF carries every page, as every PDF built before did.
+    first = {**metadata, "html_pages": {"version": 1, "carries_all": True, "linked": [linked]}}
+    assert carried_page_set(first) is None
+    assert publication_lacks_listed_pages(SimpleNamespace(metadata_json=first), {linked: "a" * 64, other: "b" * 64})
+    assert source_change_affects_publication("docs-x/tex/support/thoughts_html_attachments.txt", project="docs-x",
+                                             metadata=first, known_projects={"docs-x"}, existed_at_build=True)

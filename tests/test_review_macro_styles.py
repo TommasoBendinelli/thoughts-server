@@ -265,3 +265,56 @@ def test_compiler_snapshot_retains_only_loaded_local_styles(tmp_path):
     reports = publisher._compiler_source_reports(build, [])
     assert reports[SOURCE][1]["unresolved"] == []
     assert STYLE in reports
+
+
+def test_a_command_the_including_file_defines_is_placed_as_one_box():
+    # 24 Nov: a paper's camera-ready proposals defined \ExtApp in main.tex (\DeclareRobustCommand,
+    # \if inside, in a pending proposal); five cards of a section fragment using it became unavailable.
+    main = "docs-fixture/tex/source/main.tex"
+    fragment = "docs-fixture/tex/fragments/section.tex"
+    card = "7c1d0f3e-2b4a-4c5d-8e6f-0a1b2c3d4e5f"
+    definition = (r"\DeclareRobustCommand{\ExtApp}[2]{\ifExtended Appendix~\ref{#1}"
+                  r"\else Appendix~#2 of the extended version\fi}")
+    main_text = ("\\documentclass{article}\n\\newif\\ifExtended\n"
+                 r"\agentProposedEdit[created=2026-11-23T18:23:42.121Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]"
+                 "{p}{Defines it}{}{" + definition + "\n}"
+                 "\\begin{document}\n\\input{tex/fragments/section}\n\\end{document}\n")
+    fragment_text = (f"\\ReviewCardMaskStart{{{card}}}{{0}}%\n"
+                     "See \\ExtApp{app:x}{B} for details.\n"
+                     f"\\ReviewCardMaskEnd{{{card}}}{{0}}%\n")
+    files = {main: main_text.encode(), fragment: fragment_text.encode()}
+    _, report = instrument_source(files[fragment], source_id=fragment, sources=files)
+    assert report["unresolved"] == []
+    boxes = [s for s in report["render_segments"] if s.get("atomic_text")]
+    assert [fragment_text.encode()[s["source_start"]:s["source_end"]] for s in boxes] == [rb"\ExtApp{app:x}{B}"]
+    # Defined by no file that includes the fragment: still refused, as before.
+    _, report = instrument_source(files[fragment], source_id=fragment, sources={fragment: files[fragment]})
+    assert f"card:{card}:0" in report["unresolved"]
+    # A different argument count than the call has: refused, not guessed.
+    files[main] = main_text.replace("[2]", "[3]").encode()
+    _, report = instrument_source(files[fragment], source_id=fragment, sources=files)
+    assert f"card:{card}:0" in report["unresolved"]
+    # With an optional argument the call form is unknown: refused.
+    files[main] = main_text.replace("[2]", "[2][x]").encode()
+    _, report = instrument_source(files[fragment], source_id=fragment, sources=files)
+    assert f"card:{card}:0" in report["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "style,placed",
+    [
+        (r"\long\def\icmltitle#1{\vbox{\centering\LARGE\bf #1\par}}", True),
+        (r"\DeclareRobustCommand{\icmltitle}[1]{\vbox{\centering #1}}", True),
+        (r"\iffalse\long\def\icmltitle#1{\vbox{#1}}\fi", False),  # Not plainly defined.
+        (r"\def\icmltitle#1.{\vbox{#1}}", False),  # A delimited argument: its call form is unknown.
+    ],
+)
+def test_a_title_command_of_a_loaded_style_is_placed_as_one_box(style, placed):
+    # 24 Nov: a card around ICML's \icmltitle{…} (\long\def in icml2026.sty) was unavailable.
+    card = "91d2791a-c548-43aa-b3f8-70c75ace028e"
+    raw = ("\\documentclass{article}\n\\usepackage{tex/support/metadata}\n\\begin{document}\n\\twocolumn[\n"
+           f"\\ReviewCardMaskStart{{{card}}}{{0}}%\n"
+           "\\icmltitle{What the Data Can Reveal:\\\\Evaluating LLM Agents}\n"
+           f"\\ReviewCardMaskEnd{{{card}}}{{0}}%\n]\n\\end{{document}}\n").encode()
+    _, report = instrument_source(raw, source_id=SOURCE, sources={SOURCE: raw, STYLE: style.encode()})
+    assert (f"card:{card}:0" not in report["unresolved"]) == placed

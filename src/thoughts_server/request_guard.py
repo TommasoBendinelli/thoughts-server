@@ -38,9 +38,22 @@ PUBLIC_PATHS = frozenset({
     "/docs/oauth2-redirect",
     "/redoc",
     "/openapi.json",
+    # The web app's sign-in (protocol/web-app.md): a username and password, never more than WEB_LOGIN_LIMIT_BYTES.
+    "/v1/web/login",
+    # An app's sign-in (protocol/app-sign-in.md): the same, with the device's name and platform.
+    "/v1/apps/sign-in",
+    # The page of an invitation to a shared Project (protocol/project-links.md 14.4): the invitation's secret,
+    # and with accept a username and password, never more than WEB_LOGIN_LIMIT_BYTES.
+    "/v1/project-invitations/lookup",
+    "/v1/project-invitations/accept",
+    # The web app's files: GET only, no body.
+    "/app",
 })
-PUBLIC_PREFIXES = ("/open/document/",)
+PUBLIC_PREFIXES = ("/open/document/", "/app/")
 JSON_BODY_LIMIT_BYTES = 32 * 1024 * 1024
+WEB_LOGIN_LIMIT_BYTES = 4 * 1024
+SIGN_IN_PATHS = frozenset({"/v1/web/login", "/v1/apps/sign-in"})
+INVITATION_PATHS = frozenset({"/v1/project-invitations/lookup", "/v1/project-invitations/accept"})
 # Refusals are answered here, before the request log sees them, so they are logged here.
 LOG = logging.getLogger("uvicorn.error")
 
@@ -87,14 +100,23 @@ class RequestGuardMiddleware:
         token_is_valid: Callable[[str], bool],
         object_limit_bytes: int,
         json_limit_bytes: int = JSON_BODY_LIMIT_BYTES,
+        path_limits: dict[str, int] | None = None,
     ) -> None:
         self.app = app
         self.limiter = limiter
         self.token_is_valid = token_is_valid
         self.object_limit_bytes = object_limit_bytes
         self.json_limit_bytes = json_limit_bytes
+        # Upload routes of their own limit, by exact path (an APK upload: app_updates).
+        self.path_limits = dict(path_limits or {})
 
     def body_limit(self, path: str) -> int:
+        if path in self.path_limits:
+            return self.path_limits[path]
+        if path in SIGN_IN_PATHS or path in INVITATION_PATHS:
+            return WEB_LOGIN_LIMIT_BYTES
+        if path == "/app" or path.startswith("/app/"):
+            return 0  # files are only read
         return self.object_limit_bytes if path == "/v1/objects" else self.json_limit_bytes
 
     async def __call__(self, scope, receive, send) -> None:

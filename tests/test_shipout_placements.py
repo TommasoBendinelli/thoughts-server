@@ -238,6 +238,8 @@ def test_proposal_segments_include_generated_list_labels_and_deferred_float(comp
     with pdfplumber.open(build.pdf) as document:
         fragments = compiler_segment_locations(reader, document, raw, report, "proposal:p1", tex_literal_text)
     assert fragments
+    # Its original text is "OLD": every word of the new text differs, so every fragment is changed.
+    assert all(part.get("changed") is True for part in fragments)
     assert {part["page"] for part in fragments} == {1, 2, 3}
     text = ''.join(part["text"] for part in fragments)
     assert '1.' in text and '2.' in text

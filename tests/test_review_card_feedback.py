@@ -10,6 +10,7 @@ from test_api import upload
 
 from thoughts_server.api import create_app
 from thoughts_server.models import Entity
+from real_pdf import real_pdf
 
 DOCUMENT = "047d798c-07c0-4bfb-902a-fc5b9d78a170"
 CARD = "0072b138-d3fe-416a-83e7-1407058f0e2b"
@@ -290,7 +291,7 @@ def test_feedback_for_an_unknown_card_is_kept(client, auth_headers):
 
 def test_document_sync_carries_the_feedback_of_the_pdfs_cards(settings, auth_headers, tmp_path):
     with TestClient(create_app(replace(settings, docs_root=tmp_path / "docs"))) as client:
-        digest = upload(client, auth_headers, b"%PDF-1.7\nmanual\n")
+        digest = upload(client, auth_headers, real_pdf("manual"))
         imported = client.post("/v1/library/imports", headers=auth_headers, json={
             "document_id": DOCUMENT, "filename": "manual.pdf", "object_sha256": digest})
         assert imported.status_code == 200, imported.text

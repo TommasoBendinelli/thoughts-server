@@ -2816,12 +2816,15 @@ class PhoneSourceBundlePublisher:
                 )
                 if fragments:
                     role = "before" if proposal_id == self.preview_proposal_id else "after"
+                    # "changed": whether the word differs from the original text (readers highlight only
+                    # those when any is marked); absent where it is not known.
                     result[proposal_id] = {role: [
                         {"page": fragment["page"], "left": region[0], "top": region[1],
                          "right": region[2], "bottom": region[3], "normalized": True,
                          "verification_method": fragment.get("method", "tex_shipout_text"), "resolver_version": 3,
                          "marker_ids": fragment["marker_ids"], "occurrence": fragment["occurrence"],
-                         "duplicate": fragment.get("copy", False), "candidate_count": 1}
+                         "duplicate": fragment.get("copy", False), "candidate_count": 1,
+                         **({"changed": fragment["changed"]} if role == "after" and "changed" in fragment else {})}
                         for fragment in fragments for region in fragment["regions"]
                     ]}
         return result
@@ -3326,6 +3329,7 @@ class PhoneSourceBundlePublisher:
                     "build_sha256": fragment["build_sha256"], "resolver_version": 3,
                     "marker_ids": list(fragment["marker_ids"]), "occurrence": fragment["occurrence"],
                     "duplicate": bool(fragment.get("duplicate", False)),
+                    **({"changed": bool(fragment["changed"])} if isinstance(fragment.get("changed"), bool) else {}),
                 })
                 location["regions"].append([
                     fragment["left"], fragment["top"], fragment["right"], fragment["bottom"],

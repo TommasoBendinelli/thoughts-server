@@ -213,11 +213,21 @@ def test_without_a_waker_nothing_changes(client):
     assert responder_claim(client, reply["reply_id"]).status_code == 201
 
 
-def test_only_the_waker_of_the_notes_device_wakes_its_session(client):
-    register(client, "server", SERVER, sessions=[session_record()])  # same id, another device
-    note = send_note(client, AGENT, origin={"conversation_id": SESSION})
+def test_a_session_that_sent_through_another_device_is_woken_where_it_runs(client):
+    # A Claude Code session sends a note through the connector (another device than its machine's waker): it
+    # is still the note's own session, before the topic's owner.
+    register(client, "server", SERVER, sessions=[session_record(), session_record(OWNER_SESSION, "Linear algebra")])
+    own(client, SERVER, conversation_id=OWNER_SESSION, label="Linear algebra", document_ids=["doc-la"])
+    age_reply_listeners(client, 600)
+    note = send_note(client, AGENT, origin={"conversation_id": SESSION}, document_id="doc-la")
+    wake = listening(client, note["note_id"])["wake"]
+    assert (wake["role"], wake["machine"], wake["conversation_id"]) == ("sender", "server", SESSION)
     reply = post_reply(client, note["note_id"], reply_body()).json()
-    assert handling(client, reply["reply_id"])["covered_by"] == []
+    assert entry_summary(handling(client, reply["reply_id"]))[0] == ("other-agent", SESSION, "sender", True, "server")
+
+    # The waker of the note's own device comes first when both know the session.
+    register(client)
+    assert listening(client, note["note_id"])["wake"]["machine"] == "laptop"
 
 
 def test_a_session_that_is_not_wakeable_is_not_kept(client):
@@ -509,3 +519,89 @@ def test_migration_0032_adds_and_drops_the_waker_table(tmp_path, monkeypatch):
             )
     finally:
         engine.dispose()
+
+
+# --- pages sent to one session (agent_note_asked_pages_v1) ------------------------------------------------
+
+OVERLAY_ORIGIN = {
+    "kind": "phone_page",
+    "page": 5,
+    "pages": 42,
+    "document_name": "Trained on Tokens",
+    "reading_overlay": {"overlay_id": "367e0348-14d3-4935-ae09-46fdcf443f85", "mark_id": "m10", "kind": "read"},
+}
+
+
+def ask(client, conversation_id, **origin):
+    return send_note(
+        client,
+        PHONE,
+        title="About “Our conjectured mechanism for emergent calibration builds on t…” (p. 5)",
+        document_id="doc-paper",
+        origin={**OVERLAY_ORIGIN, "conversation_id": conversation_id, **origin},
+    )
+
+
+def test_health_advertises_asked_pages(client):
+    assert "agent_note_asked_pages_v1" in client.get("/v1/health").json()["capabilities"]
+
+
+def test_a_page_sent_to_a_session_wakes_that_session_on_its_own_machine(client):
+    # The overlay's session runs on the server machine (another device than the phone and the laptop); a topic
+    # owner of the same document on the laptop comes after it.
+    register_fallback(client)
+    register(client, "server", SERVER, sessions=[session_record(OTHER_SESSION, "Fedora study session"),
+                                                 session_record(FALLBACK_SESSION, "Study desk")],
+             fallback={"session_id": FALLBACK_SESSION, "title": "Study desk"})
+    register(client, sessions=[session_record(OWNER_SESSION, "Paper reading")])
+    own(client, conversation_id=OWNER_SESSION, label="Paper reading", document_ids=["doc-paper"])
+    age_reply_listeners(client, 600)
+    page = ask(client, OTHER_SESSION)
+    record = handling(client, page["note_id"])
+    assert record["kind"] == "page"
+    assert entry_summary(record) == [
+        ("other-agent", OTHER_SESSION, "sender", True, "server"),
+        ("test-device", OWNER_SESSION, "owner", True, "laptop"),
+    ]
+    assert record["wake_target"]["conversation_id"] == OTHER_SESSION
+    assert record["wake_target"]["machine"] == "server"
+    # The responder waits for it; the session's own claim wins.
+    assert responder_claim(client, page["note_id"]).status_code == 409
+    taken = client.post(f"/v1/agent-notes/handling/{page['note_id']}/claim", headers=SERVER,
+                        json={"conversation_id": OTHER_SESSION, "only_if_covering": True})
+    assert taken.status_code == 201, taken.text
+
+
+def test_a_listening_session_covers_a_page_sent_to_it_and_finds_it_in_its_page_feed(client):
+    start = client.get("/v1/agent-notes/pages", headers=SERVER).json()["cursor"]
+    listen(client, SERVER, OTHER_SESSION)
+    page = ask(client, OTHER_SESSION)
+    other = ask(client, SESSION)
+    record = handling(client, page["note_id"])
+    assert [(c["device_id"], c["conversation_id"]) for c in record["covered_by"]] == [("other-agent", OTHER_SESSION)]
+    mine = client.get("/v1/agent-notes/pages", params={"after": start, "conversation_id": OTHER_SESSION},
+                      headers=SERVER).json()["notes"]
+    assert [n["note_id"] for n in mine] == [page["note_id"]]
+    assert other["note_id"] not in [n["note_id"] for n in mine]
+    assert mine[0]["origin"]["reading_overlay"]["mark_id"] == "m10"
+    # Every page is still in the unfiltered feed.
+    everything = client.get("/v1/agent-notes/pages", params={"after": start}, headers=SERVER).json()["notes"]
+    assert {page["note_id"], other["note_id"]} <= {n["note_id"] for n in everything}
+
+
+def test_a_page_for_a_session_nobody_can_wake_goes_to_the_fallback(client):
+    register_fallback(client)
+    page = ask(client, "0d1e2f30-4152-4637-8899-aabbccddeeff")
+    record = handling(client, page["note_id"])
+    assert record["covered_by"] == []
+    assert record["wake_target"]["role"] == "responder" and record["wake_target"]["title"] == "Study desk"
+
+
+def test_a_note_from_an_agent_is_not_a_page_for_a_session(client):
+    # origin.conversation_id on an agent's own note keeps its meaning: the session that sent it. A waker of
+    # another device that knows that session wakes it as the note's sender (a session that sent through the
+    # connector, 28 Nov 2026), not as the session a page was sent to.
+    register(client, "server", SERVER, sessions=[session_record(OTHER_SESSION, "Fedora study session")])
+    note = send_note(client, AGENT, origin={"conversation_id": OTHER_SESSION})
+    wake = listening(client, note["note_id"])["wake"]
+    assert (wake["role"], wake["machine"], wake["conversation_id"]) == ("sender", "server", OTHER_SESSION)

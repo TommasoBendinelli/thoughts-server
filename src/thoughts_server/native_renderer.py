@@ -1305,8 +1305,8 @@ def _verify_tex_closure(
             flush=True,
         )
     from .html_attachments import attachments
-    # HTML attachments belong to connected docs-* folders only.
-    listed_pages = {page["path"]: page for page in attachments(project_root)} if not is_default_folder(build.project) else {}
+    # A connected docs-* folder and a Project's default folder both have HTML pages (protocol/html-pages.md 1).
+    listed_pages = {page["path"]: page for page in attachments(project_root, build.project)}
     for relative, entry in declared.items():
         path = docs_root / relative
         if not path.is_file():
@@ -1377,6 +1377,71 @@ def _verify_tex_closure(
     closure_bytes = (json.dumps(closure_payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
     closure_payload["closure_sha256"] = hashlib.sha256(closure_bytes).hexdigest()
     return closure_payload
+
+
+HTML_PAGE_LINK = re.compile(r"thoughts-html:([^\s\"'<>()\\{}\[\]]+)")
+
+
+def _folder_page_carrier(docs_root: Path, project: str) -> str | None:
+    """The PDF of a source folder that carries all its HTML pages: its alphabetically first.
+
+    A PDF carries the pages it links; the folder's first carries them all, so every page is in
+    some PDF of the folder (a phone lists a Project's pages from the PDFs it holds).
+    """
+    from .project_documents import project_documents
+    try:
+        outputs = [document.output for document in project_documents(docs_root / project, allow_missing_inputs=True)]
+    except Exception:  # A folder whose documents cannot be read keeps every page in each PDF.
+        return None
+    return min(outputs) if outputs else None
+
+
+def _linked_html_pages(pdf: Path, docs_root: Path, project: str) -> set[str]:
+    """The HTML pages of ``project`` the PDF links (``thoughts-html:`` links), and the pages
+    those pages link in turn; a page that does not exist yet is still linked."""
+    from urllib.parse import unquote, urlsplit
+    from pypdf import PdfReader
+    from .source_resources import is_html_source_path
+
+    def page_of(link: str) -> str | None:
+        path = unquote(urlsplit(link).path).lstrip("/")
+        return path if is_html_source_path(path, project) and path.lower().endswith((".html", ".htm")) else None
+
+    linked: set[str] = set()
+    for page in PdfReader(pdf).pages:
+        for reference in page.get("/Annots", []) or []:
+            action = reference.get_object().get("/A")
+            uri = str(action.get("/URI", "")) if action and action.get("/S") == "/URI" else ""
+            if uri.startswith("thoughts-html:") and (path := page_of(uri[len("thoughts-html:"):])):
+                linked.add(path)
+    pending = sorted(linked)
+    while pending:
+        path = docs_root / pending.pop()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        except OSError:
+            text = ""
+        for match in HTML_PAGE_LINK.finditer(text):
+            other = page_of(match.group(1))
+            if other is not None and other not in linked:
+                linked.add(other)
+                pending.append(other)
+    return linked
+
+
+def _narrow_closure_pages(closure: dict, linked: set[str], carries_all: bool) -> dict:
+    """The verified closure with only the HTML pages the PDF carries among its resources."""
+    if carries_all:
+        return closure
+    resources = [resource for resource in closure["source_resources"]
+                 if resource.get("kind") != "html_attachment" or resource.get("path") in linked]
+    if len(resources) == len(closure["source_resources"]):
+        return closure
+    payload = {key: value for key, value in closure.items() if key != "closure_sha256"}
+    payload["source_resources"] = resources
+    closure_bytes = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    payload["closure_sha256"] = hashlib.sha256(closure_bytes).hexdigest()
+    return payload
 
 
 def _read_layout(path: Path) -> dict | None:
@@ -1943,6 +2008,57 @@ def _render_projects_independently(
     return [outputs[name] for name in sorted(outputs)]
 
 
+def _set_aside_missing_documents(docs_root: Path, projects: list[Path]) -> list[DocumentRenderError]:
+    """Leave documents whose source file is gone out of this run's copy of their Project.
+
+    A Sync can publish the deletion of a document's source before the change that removes the
+    document from its Project reaches the server; a build in between found the Project listing a
+    missing file and failed every document of the Project. Such a document now fails alone
+    ("document input unavailable") and the rest of its Project builds. Only the build's own
+    workspace copy of the Project configuration changes. A source that exists but is unusable
+    (a link out of the folder) is not set aside: it fails as before.
+    """
+    from . import project_configuration as pc
+    from .project_documents import project_documents
+    failures: list[DocumentRenderError] = []
+    for project in projects:
+        owner = folder_owner(project)
+        try:
+            missing = [document for document in project_documents(project, allow_missing_inputs=True)
+                       if not os.path.lexists(project / document.source)]
+            if not missing:
+                continue
+            found = pc.find(docs_root, owner)
+        except (RenderError, ValueError, OSError):
+            continue  # The Project's own build reports what is wrong with it.
+        if found is None:
+            continue
+        value = found[1]
+        folder = next((item for item in value.get("source_folders", []) if item.get("path") == owner), None)
+        if folder is None:
+            continue
+        gone = {document.source for document in missing}
+        changed = False
+        for entry in value.get("documents", []):
+            source = entry.get("source")
+            if (entry.get("format") != "pdf" and isinstance(source, dict) and source.get("folder_id") == folder.get("folder_id")
+                    and source.get("path") in gone and entry.get("included")):
+                entry["included"] = False
+                changed = True
+        if not changed:
+            continue
+        try:
+            pc.save(docs_root, value)
+        except (ValueError, OSError):
+            continue
+        failures.extend(
+            DocumentRenderError(document.output, owner, "document_input_unavailable",
+                                f"document input unavailable: {document.source}")
+            for document in missing
+        )
+    return failures
+
+
 def render(
     docs_root: Path,
     publication_root: Path,
@@ -1954,11 +2070,23 @@ def render(
     prepare_comments: bool = True,
     preview_proposal_id: str | None = None,
     _bootstrap_link_projects: set[str] | None = None,
+    set_aside_missing_documents: bool = False,
 ) -> list[Path]:
     docs_root = docs_root.resolve()
     publication_root = publication_root.resolve()
     artifact_root = artifact_root.resolve()
     projects = discover_projects(docs_root)
+    if set_aside_missing_documents:
+        set_aside = _set_aside_missing_documents(docs_root, projects)
+        for failure in set_aside:
+            if not targets or failure.pdf_filename in targets:
+                message = " ".join(failure.message.replace("\t", " ").split())
+                print(f"MJPDF_FAILURE\t{failure.pdf_filename}\t{failure.source}\t{failure.code}: {message}", flush=True)
+        if targets and set_aside:
+            gone = {failure.pdf_filename for failure in set_aside}
+            targets = [target for target in targets if target not in gone]
+            if not targets:
+                return []
     selected = (
         list(dict.fromkeys(_target_project(docs_root, projects, target) for target in targets))
         if targets
@@ -2050,13 +2178,12 @@ def render(
             build_target = source.pdf.name
             _verify_source_project_inputs(docs_root, document_build)
             expectation = closure_expectations.get(build_target)
+            closure = None
             if expectation is not None:
                 with timed_stage(f"Verifying input closure for {build_target}"):
                     closure = _verify_tex_closure(docs_root, document_build, build_target, expectation)
                 closure_root.mkdir(parents=True, exist_ok=True)
                 (closure_root / f"{build_target}.json").write_text(json.dumps(closure, indent=2, sort_keys=True) + "\n")
-                print(f"THOUGHTS_CLOSURE\t{build_target}\t{closure['closure_sha256']}\t"
-                      f"{closure['input_count']}\t{closure['input_bytes']}", flush=True)
             if source.source_format != "markdown" and source.fls is not None:
                 # The server narrows which documents a later source edit makes stale.
                 from . import component_cache
@@ -2073,8 +2200,23 @@ def render(
                     (dependency_root / f"{build_target}.json").write_text(json.dumps(
                         {"version": 1, "target": build_target, "paths": paths}, sort_keys=True,
                     ) + "\n")
-            outputs.append(_publish_document_pdf(docs_root, document_build, publication_root,
-                                                render_validation=render_validation))
+            output = _publish_document_pdf(docs_root, document_build, publication_root,
+                                           render_validation=render_validation)
+            outputs.append(output)
+            if closure is not None:
+                # The PDF carries the HTML pages it links (the folder's first PDF all of them).
+                carries_all = build_target == _folder_page_carrier(docs_root, build.project)
+                linked = _linked_html_pages(output, docs_root, build.project)
+                closure = _narrow_closure_pages(closure, linked, carries_all)
+                (closure_root / f"{build_target}.json").write_text(json.dumps(closure, indent=2, sort_keys=True) + "\n")
+                pages_root = artifact_root / "html-pages"
+                pages_root.mkdir(parents=True, exist_ok=True)
+                (pages_root / f"{build_target}.json").write_text(json.dumps(
+                    {"version": 1, "target": build_target, "carries_all": carries_all, "linked": sorted(linked)},
+                    sort_keys=True,
+                ) + "\n")
+                print(f"THOUGHTS_CLOSURE\t{build_target}\t{closure['closure_sha256']}\t"
+                      f"{closure['input_count']}\t{closure['input_bytes']}", flush=True)
             _progress("publishing", index, len(selected_sources), "documents", f"Published {build_target}")
 
         _progress("indexing_sources", 0, 1, "steps", "Updating the source-linked PDF index")
@@ -2106,6 +2248,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target", action="append", dest="targets")
     parser.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 1))
     parser.add_argument("--structural-validation-only", action="store_true")
+    # The build's own workspace: a document whose source is gone fails alone (_set_aside_missing_documents).
+    parser.add_argument("--set-aside-missing-documents", action="store_true")
     return parser.parse_args()
 
 
@@ -2143,6 +2287,8 @@ def main() -> int:
             targets=args.targets,
             jobs=max(1, args.jobs),
             render_validation=not args.structural_validation_only,
+            # Off unless asked for (callers that build their own arguments predate the flag).
+            set_aside_missing_documents=getattr(args, "set_aside_missing_documents", False),
         )
     except DocumentRenderError as error:
         message = " ".join(error.message.replace("\t", " ").split())

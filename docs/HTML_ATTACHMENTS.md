@@ -28,6 +28,12 @@ Since capability `html_pages_v1` every device keeps a folder's pages in step: a 
 Sync, and a page the Mac's folder gains or changes is added to the folder's list. The list is the
 manifest above; Fedora alone writes it. See `protocol/html-pages.md`.
 
+Since capability `html_live_pages_v1` a page can also be *live*: its HTML is a small stub naming an
+address (`<meta name="thoughts-live-page" content="http://…">`, the connector's `add_live_page`), and
+readers load that address, after asking once per origin, instead of the sealed-off page. Take
+Snapshot saves what it shows as an ordinary embedded page at the same path. See
+`protocol/html-live-pages.md`.
+
 ## Review cards in attachments
 
 Capability `html_attachment_cards_v1`. Clients offer **New review card** inside an attachment page only when the server advertises it.

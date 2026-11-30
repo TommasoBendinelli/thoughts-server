@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import subprocess
+import sys
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -285,6 +286,31 @@ def _review_worker_main() -> None:
     ).run_forever(IdleExit.from_environment())
 
 
+def _check_invite_username(args) -> None:
+    """Normalize ``args.username`` and refuse one that is invalid or held by another Library."""
+    import os
+
+    from .config import normalize_public_base_url
+    from .libraries import all_library_settings
+    from .multi_library import username_elsewhere
+    from .web_logins import USERNAME_RULE, normalize_username
+
+    username = normalize_username(args.username)
+    if username is None:
+        raise SystemExit(USERNAME_RULE)
+    args.username = username
+    if args.server is not None:
+        try:
+            args.server = normalize_public_base_url(args.server)
+        except ValueError as error:
+            raise SystemExit(str(error).replace("THOUGHTS_PUBLIC_BASE_URL", "--server")) from error
+    base = Settings.base_from_env()
+    library = args.library or os.environ.get("THOUGHTS_LIBRARY", "").strip() or base.library_id
+    others = username_elsewhere(all_library_settings(base), library, username)
+    if others:
+        raise SystemExit(f"The username {username} belongs to another Library ({', '.join(others)})")
+
+
 def _list_libraries() -> None:
     from .libraries import all_library_settings, library_names
 
@@ -337,6 +363,34 @@ def _upgrade_library_databases(alembic_config: str) -> None:
         print(f"Library {settings.library_id}: database at the latest schema.")
 
 
+def _project_link_command(args) -> None:
+    """share-project, unshare-project and audit-project-link: they span two Libraries."""
+    from .libraries import all_library_settings
+    from .project_links import (ProjectLinkError, audit_project_link, close_handles, open_handles,
+                                share_project, unshare_project)
+
+    handles = open_handles(all_library_settings(Settings.base_from_env()))
+    try:
+        if args.command == "share-project":
+            report = share_project(handles, args.project, owner_library=args.owner_library,
+                                   member_username=args.member_username, owner_username=args.owner_username,
+                                   request_builds=True)
+        elif args.command == "unshare-project":
+            report = unshare_project(handles, args.project, owner_library=args.owner_library,
+                                     member_username=args.member_username, reason=args.reason)
+        else:
+            report = audit_project_link(handles, args.project, owner_library=args.owner_library,
+                                        member_username=args.member_username)
+    except ProjectLinkError as error:
+        print(json.dumps(error.as_dict(), indent=2, ensure_ascii=False))
+        raise SystemExit(1) from error
+    finally:
+        close_handles(handles)
+    print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+    if args.command == "audit-project-link" and not report.get("ok"):
+        raise SystemExit(1)
+
+
 def admin_main() -> None:
     parser = argparse.ArgumentParser(description="Administer Thoughts Server")
     parser.add_argument("--database-url")
@@ -357,6 +411,19 @@ def admin_main() -> None:
     rotate_parser.add_argument("device_id")
     rotate_parser.add_argument("--token")
     subparsers.add_parser("list-devices")
+    invite_parser = subparsers.add_parser(
+        "invite",
+        help="Give a login an invite (creating the login when it does not exist) and print its link.",
+        description=(
+            "Print the link of a new invite for USERNAME (protocol/app-sign-in.md): the person opens it, "
+            "chooses a password and signs in. The invite is valid for 7 days and replaces any earlier one; "
+            "an existing login keeps its password until the invite is used. The link is the only copy of "
+            "the invite."
+        ),
+    )
+    invite_parser.add_argument("username")
+    invite_parser.add_argument(
+        "--server", help="the server's public address in the link (default: THOUGHTS_PUBLIC_BASE_URL)")
     from .auto_deleted_comments import LIMITATION
     report_parser = subparsers.add_parser(
         "report-auto-deleted-comments",
@@ -405,7 +472,41 @@ def admin_main() -> None:
     linked_repair_parser.add_argument("--include-attempted", action="store_true")
     trace_parser = subparsers.add_parser("inspect-trace")
     trace_parser.add_argument("trace_id")
+    share_parser = subparsers.add_parser(
+        "share-project",
+        help="Share a Project with the person who holds USERNAME: a linked copy in their Library.",
+        description=(
+            "Link a Project of the owner's Library to the Library that holds --with (protocol/project-links.md): "
+            "the member's Library gets a live copy, and the API's link service copies changes both ways. "
+            "Refused when either Library compiles without the sandbox or the member's Library already has "
+            "parts of the Project under the same names. Running it again completes an interrupted seeding."
+        ),
+    )
+    share_parser.add_argument("project", help="the Project's ID or name in the owner's Library")
+    share_parser.add_argument("--owner-library", required=True)
+    share_parser.add_argument("--with", dest="member_username", required=True, metavar="USERNAME")
+    share_parser.add_argument("--owner-username", help="the owner's name in refusals (default: the owner's login)")
+    unshare_parser = subparsers.add_parser(
+        "unshare-project",
+        help="End a Project link; the member keeps a frozen copy as an ordinary Project of their Library.",
+    )
+    unshare_parser.add_argument("project")
+    unshare_parser.add_argument("--owner-library", required=True)
+    unshare_parser.add_argument("--with", dest="member_username", required=True, metavar="USERNAME")
+    unshare_parser.add_argument("--reason", choices=("revoke", "leave"), default="revoke")
+    audit_link_parser = subparsers.add_parser(
+        "audit-project-link",
+        help="Compare both copies of a shared Project and check their integrity (read-only).",
+    )
+    audit_link_parser.add_argument("project")
+    audit_link_parser.add_argument("--owner-library", required=True)
+    audit_link_parser.add_argument("--with", dest="member_username", required=True, metavar="USERNAME")
     args = parser.parse_args()
+    if args.command in {"share-project", "unshare-project", "audit-project-link"}:
+        _project_link_command(args)
+        return
+    if args.command == "invite":
+        _check_invite_username(args)
     if args.library:
         import os
 
@@ -478,6 +579,13 @@ def admin_main() -> None:
         elif args.command == "list-devices":
             for device in session.scalars(select(Device).order_by(Device.id)):
                 print(json.dumps({"id": device.id, "name": device.name, "enabled": device.enabled}))
+        elif args.command == "invite":
+            from .app_sign_in import invite_link
+            from .web_logins import issue_invite
+            invite, expires_at = issue_invite(session, args.username)
+            session.commit()
+            print(invite_link(args.server or settings.public_base_url, args.username, invite))
+            print(f"Invite for {args.username}, valid until {expires_at.isoformat()}.", file=sys.stderr)
         elif args.command == "revoke-device":
             device = session.get(Device, args.device_id)
             if device is None:

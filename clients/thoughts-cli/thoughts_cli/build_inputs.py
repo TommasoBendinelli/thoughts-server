@@ -42,8 +42,16 @@ its snapshot is registered.
 a path whose bytes differ between the folder's snapshots is left out (Fedora
 materializes the newest version of a path for every PDF, and which one is newest
 is not visible to a client), and an object Fedora no longer holds is left out.
-Only Markdown and standalone LaTeX notes of a Project's default folder are
-supported; connected docs-* folders are refused (``unsupported_document``).
+publish-build-inputs supports only Markdown and standalone LaTeX notes of a
+Project's default folder; connected docs-* folders are refused
+(``unsupported_document``). add-document (existing_documents.py) also composes
+for a connected folder's document: the folder's other PDFs carry the same
+entries (production, ETH folder: six PDFs, one 40-entry snapshot, the Mac's
+for the newest deck identical), so their union is what the Mac would publish,
+plus the Project's selected imported PDFs at their default-folder paths
+(``external_pdf``, as the desktop declares them for every folder). Without
+any such snapshot of the folder it is refused: only the Mac knows which of
+the folder's files are build inputs.
 """
 
 from __future__ import annotations
@@ -69,6 +77,8 @@ ROLES = frozenset({"asset", "generated", "external_pdf"})
 MAX_ENTRIES = 10000
 # thoughts_server.source_owner.DEFAULT_FOLDER (``documents`` is the legacy spelling).
 DEFAULT_FOLDER = re.compile(r"\.thoughts/projects/[0-9a-f]{64}/(?:default|documents)")
+# thoughts_server.source_owner.CONNECTED_FOLDER: a docs-* folder a Project connects.
+CONNECTED_FOLDER = re.compile(r"docs-[A-Za-z0-9_.-]+")
 # thoughts_server.uniform_manifest.managed_pdf_path: an imported PDF at a default folder's root.
 MANAGED_PDF = re.compile(r"\.thoughts/projects/[0-9a-f]{64}/(?:default|documents)/[A-Za-z0-9][A-Za-z0-9_.-]*\.pdf")
 THIRD_PARTY_PDF = re.compile(r"third_party/[^/]+\.pdf", re.IGNORECASE)
@@ -93,7 +103,8 @@ class InputsRequest:
 
 @dataclass(frozen=True)
 class Note:
-    """A note of a Project's default folder and the PDF it builds."""
+    """A note of one of a Project's folders (its default folder, or for add-document a connected docs-*
+    folder) and the PDF it builds."""
     project: dict[str, Any]
     folder: str
     document_id: str
@@ -163,8 +174,53 @@ def legacy_output(folder: str, relative: str) -> str:
     return "document_" + sha256_hex(f"{owner}/{relative}".encode())[:20] + ".pdf"
 
 
-def find_note(catalogue: Any, request: InputsRequest) -> Note:
-    """The requested note in the catalogue; refused unless it is a selected Markdown or LaTeX note of a default folder."""
+def connected_output(folder: str, relative: str, fmt: str) -> str:
+    """The PDF a newly declared document of a connected docs-* folder builds.
+
+    Markdown: as the desktop names it (thoughts_server.library_projects.desktop_markdown_output),
+    by its path below markdown/source, else folder:<path>. LaTeX: the server's name
+    (project_documents.component_output)."""
+    if fmt == "markdown":
+        name = relative.removeprefix("markdown/source/") if relative.startswith("markdown/source/") else "folder:" + relative
+        return "document_" + sha256_hex(name.encode())[:20] + ".pdf"
+    path = PurePosixPath(relative)
+    stem = path.stem
+    if path.parent.as_posix() != "tex/source" or path.suffix.lower() != ".tex":
+        stem += "_" + sha256_hex(relative.encode())[:12]
+    filename = f"{folder.removeprefix('docs-')}_{stem}.pdf"
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.pdf", filename):
+        return filename
+    stem = re.sub(r"_{2,}", "_", re.sub(r"[^A-Za-z0-9_.-]+", "_", filename.removesuffix(".pdf"))).strip("_.-")
+    return (stem or "document") + ".pdf"
+
+
+def connected_folder(project: dict[str, Any], source: str) -> tuple[str, str] | None:
+    """(path, folder_id) of the Project's connected docs-* folder that holds source, from its manifest."""
+    configuration = project.get("project_configuration")
+    if not isinstance(configuration, dict):
+        return None
+    for item in configuration.get("source_folders") or []:
+        if (isinstance(item, dict) and item.get("folder_id") != configuration.get("default_folder_id")
+                and isinstance(item.get("path"), str) and isinstance(item.get("folder_id"), str)
+                and CONNECTED_FOLDER.fullmatch(item["path"]) and source.startswith(item["path"] + "/")):
+            return item["path"], item["folder_id"]
+    return None
+
+
+def folder_id(project: dict[str, Any], folder: str) -> str | None:
+    """The manifest's identity of one of the Project's folders."""
+    configuration = project.get("project_configuration") or {}
+    return next((item.get("folder_id") for item in configuration.get("source_folders") or []
+                 if isinstance(item, dict) and item.get("path") == folder), None)
+
+
+def is_default_folder(folder: str) -> bool:
+    return bool(DEFAULT_FOLDER.fullmatch(folder))
+
+
+def find_note(catalogue: Any, request: InputsRequest, *, connected: bool = False) -> Note:
+    """The requested note in the catalogue; refused unless it is a selected Markdown or LaTeX note of a default folder
+    (or, with ``connected``, of a connected docs-* folder: add-document)."""
     projects = catalogue.get("projects") if isinstance(catalogue, dict) else None
     if not isinstance(projects, list):
         raise AuthoringRefused("read_failed", "The server returned no Library Project catalogue.")
@@ -182,10 +238,10 @@ def find_note(catalogue: Any, request: InputsRequest) -> Note:
         if document is None:
             raise AuthoringRefused("unknown_document", f"{source} is not a document of the Project "
                                                        f"{project.get('name')!r}.", source=source)
-    return note_of(project, document)
+    return note_of(project, document, connected=connected)
 
 
-def note_of(project: dict[str, Any], document: dict[str, Any]) -> Note:
+def note_of(project: dict[str, Any], document: dict[str, Any], *, connected: bool = False) -> Note:
     name = project.get("name")
     folder = configured_default_folder(project)
     if folder is None:
@@ -194,24 +250,30 @@ def note_of(project: dict[str, Any], document: dict[str, Any]) -> Note:
     document_id = document.get("document_id")
     if not isinstance(source, str) or not isinstance(document_id, str):
         raise unsupported("Only Markdown and LaTeX notes have build inputs; imported PDFs and HTML pages need none.")
+    default_id = expected = project["project_configuration"].get("default_folder_id")
     if not source.startswith(folder + "/"):
-        raise unsupported(f"{source} is not in the Project's default folder; notes of connected folders get their "
-                          "build inputs from the Mac.", source=source)
+        other = connected_folder(project, source) if connected else None
+        if other is None:
+            raise unsupported(f"{source} is not in the Project's default folder; notes of connected folders get their "
+                              "build inputs from the Mac.", source=source)
+        folder, expected = other
     configuration = project["project_configuration"]
     declared = next((entry for entry in configuration.get("documents") or []
                      if isinstance(entry, dict) and entry.get("document_id") == document_id), None)
     relative = source[len(folder) + 1:]
     if (declared is None or not isinstance(declared.get("source"), dict)
-            or declared["source"].get("folder_id") != configuration.get("default_folder_id")
+            or declared["source"].get("folder_id") != expected
             or declared["source"].get("path") != relative):
-        raise unsupported(f"The Project's manifest does not declare {source} in its default folder.", source=source)
+        where = "its default folder" if expected == default_id else folder
+        raise unsupported(f"The Project's manifest does not declare {source} in {where}.", source=source)
     fmt = declared.get("format")
     if fmt not in {"markdown", "latex"}:
         raise unsupported(f"{source} is a {fmt} document; only Markdown and LaTeX notes are built.", source=source)
     rendering = (configuration.get("rendering") or {}).get(document_id)
     target = rendering.get("output") if isinstance(rendering, dict) else None
     if not isinstance(target, str):
-        target = document.get("filename") if isinstance(document.get("filename"), str) else legacy_output(folder, relative)
+        target = document.get("filename") if isinstance(document.get("filename"), str) else (
+            legacy_output(folder, relative) if is_default_folder(folder) else connected_output(folder, relative, fmt))
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.pdf", target):
         raise unsupported(f"{source} builds an unexpected PDF name {target!r}.", source=source)
     return Note(project=project, folder=folder, document_id=document_id, source=source, relative=relative,
@@ -219,17 +281,25 @@ def note_of(project: dict[str, Any], document: dict[str, Any]) -> Note:
 
 
 def planned_note(project: dict[str, Any], source: str, document_id: str, fmt: str) -> Note:
-    """The note create-document is about to declare (include_source), so its snapshot can be composed first.
+    """The note create-document or add-document is about to declare (include_source), so its snapshot can be
+    composed first.
 
-    Its PDF is the one the server names a new default-folder document (default_folder_output)."""
+    Its PDF is the one the server names a new default-folder document (default_folder_output), or a new
+    document of a connected folder (connected_output)."""
     folder = configured_default_folder(project)
     if folder is None:
         raise unsupported(f"The Project {project.get('name')!r} has no Project manifest with a default folder.")
-    if not source.startswith(folder + "/"):
-        raise unsupported(f"{source} is not in the Project's default folder.", source=source)
-    relative = source[len(folder) + 1:]
+    if source.startswith(folder + "/"):
+        relative = source[len(folder) + 1:]
+        target = legacy_output(folder, relative)
+    elif (other := connected_folder(project, source)) is not None:
+        folder = other[0]
+        relative = source[len(folder) + 1:]
+        target = connected_output(folder, relative, fmt)
+    else:
+        raise unsupported(f"{source} is not in a folder of the Project.", source=source)
     return Note(project=project, folder=folder, document_id=document_id, source=source, relative=relative,
-                format=fmt, target=legacy_output(folder, relative), published=True)
+                format=fmt, target=target, published=True)
 
 
 def folder_targets(note: Note) -> list[str]:
@@ -238,26 +308,30 @@ def folder_targets(note: Note) -> list[str]:
     configuration = note.project["project_configuration"]
     rendering = configuration.get("rendering") or {}
     listed = {document.get("document_id"): document.get("filename") for document in documents.documents(note.project)}
+    identity = folder_id(note.project, note.folder)
     targets = set()
     for entry in configuration.get("documents") or []:
         if (not isinstance(entry, dict) or entry.get("format") not in {"markdown", "latex"}
                 or entry.get("included") is not True
                 or entry.get("document_id") == note.document_id or not isinstance(entry.get("source"), dict)
-                or entry["source"].get("folder_id") != configuration.get("default_folder_id")):
+                or identity is None or entry["source"].get("folder_id") != identity):
             continue
         output = (rendering.get(entry.get("document_id")) or {}).get("output")
         if not isinstance(output, str):
             output = listed.get(entry.get("document_id"))
         if not isinstance(output, str) and isinstance(entry["source"].get("path"), str):
-            output = legacy_output(note.folder, entry["source"]["path"])
+            output = (legacy_output(note.folder, entry["source"]["path"]) if is_default_folder(note.folder)
+                      else connected_output(note.folder, entry["source"]["path"], entry["format"]))
         if isinstance(output, str) and output != note.target:
             targets.add(output)
     return sorted(targets)
 
 
 def managed_pdfs(note: Note) -> list[dict[str, Any]]:
-    """The Project's selected imported PDFs of this folder (buildinputs.cpp projectAttachments)."""
+    """The Project's selected imported PDFs (buildinputs.cpp projectAttachments), at the root of its default folder;
+    a connected folder's notes declare them too (external_pdf at their default-folder path)."""
     configuration = note.project["project_configuration"]
+    default = configured_default_folder(note.project) or note.folder
     rendering = configuration.get("rendering") or {}
     found = []
     for entry in configuration.get("documents") or []:
@@ -269,7 +343,7 @@ def managed_pdfs(note: Note) -> list[dict[str, Any]]:
         digest = (rendering.get(entry.get("document_id")) or {}).get("sha256")
         if not isinstance(source, str) or not source or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise unsupported("The Project's manifest has an imported PDF without its source or SHA-256.")
-        path = posixpath.normpath(note.folder + "/" + source)
+        path = posixpath.normpath(default + "/" + source)
         if not MANAGED_PDF.fullmatch(path):
             # The desktop refuses the whole inventory (project_attachments: "PDF inputs must
             # belong to a Project's managed documents directory").
@@ -406,9 +480,11 @@ def compose(note: Note, sources: Iterable[str], folder_snapshots: Iterable[dict[
     # The folder's inputs as the Mac published them; the managed PDFs come from the manifest below.
     found: dict[str, dict[str, Any]] = {}
     ambiguous: set[str] = set()
+    published_folder = False
     for snapshot in folder_snapshots:
         if snapshot.get("project") != note.folder or snapshot.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
             continue
+        published_folder = True
         for entry in snapshot.get("entries") or []:
             if not isinstance(entry, dict) or entry.get("role") not in ROLES:
                 continue
@@ -429,14 +505,23 @@ def compose(note: Note, sources: Iterable[str], folder_snapshots: Iterable[dict[
             if previous is not None and (previous["sha256"], previous["size_bytes"]) != (entry["sha256"], entry["size_bytes"]):
                 ambiguous.add(path)
             found.setdefault(path, {key: entry[key] for key in ("path", "sha256", "size_bytes", "media_type", "role")})
+    if not published_folder and not is_default_folder(note.folder):
+        # A default folder's first note needs only its Project's PDFs; a connected folder holds figures and
+        # styles that only the Mac's snapshots name.
+        raise unsupported(
+            f"No document of {note.folder} has build inputs on the server yet, so Thoughts cannot tell which files "
+            f"of the folder {note.source} needs. Tick it in the Mac's Manage documents (the Mac publishes them).",
+            source=note.source)
     for path in sorted(ambiguous):
         del found[path]
         warnings.append({"code": "build_input_ambiguous", "path": path, "message": (
             f"{path} has two versions in the folder's published build inputs; it was left out until the Mac "
             "publishes the folder again.")})
-    # The Project's selected imported PDFs, exactly as the desktop declares them.
+    # The Project's selected imported PDFs, exactly as the desktop declares them; for a connected folder's
+    # note they are outside its folder, so its .ThoughtIgnore does not apply.
+    default = is_default_folder(note.folder)
     for pdf in managed_pdfs(note):
-        if keep(pdf["path"]):
+        if keep(pdf["path"]) if default else (_plain_path(pdf["path"]) and pdf["path"] not in canonical):
             found[pdf["path"]] = {"path": pdf["path"], "sha256": pdf["sha256"], "size_bytes": None,
                                   "media_type": "application/pdf", "role": "external_pdf"}
     # Fedora must hold every object; the client has no bytes to upload.

@@ -21,18 +21,24 @@ MANIFEST = "tex/support/thoughts_html_attachments.txt"
 def is_attachment_path(path: object) -> bool:
     """A logical path a ``thoughts-html:`` link can name (the source closure's ``html_attachment`` rule).
 
-    Imported attachments live at ``docs-<folder>/tex/support/html/<file>.html``; HTML files
-    in a connected folder's source tree (``tex/`` or ``markdown/``) are attachments too.
+    Imported attachments live at ``<folder>/tex/support/html/<file>.html``; HTML files in a
+    source folder's tree (``tex/`` or ``markdown/``) are attachments too. The folder is a
+    connected ``docs-*`` folder or a Project's default folder (``.thoughts/projects/<id>/default``).
     """
-    if not isinstance(path, str):
+    from .source_owner import owner_of
+    owner = owner_of(path) if isinstance(path, str) else None
+    if owner is None:
         return False
     try:
-        return source_resource_kind(path, path.partition("/")[0]) == "html_attachment"
+        return source_resource_kind(path, owner) == "html_attachment"
     except SourceResourceError:
         return False
 
 
-def attachments(project_root: Path) -> list[dict]:
+def attachments(project_root: Path, owner: str | None = None) -> list[dict]:
+    """The pages a source folder's list names; ``owner`` is the folder's docs-root path
+    (``docs-x`` or ``.thoughts/projects/<id>/default``), read from ``project_root`` when omitted."""
+    from .source_owner import folder_owner
     path = project_root / MANIFEST
     if not path.exists():
         return []
@@ -41,7 +47,7 @@ def attachments(project_root: Path) -> list[dict]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict) or value.get("schema_version") != 1:
         raise ValueError("Invalid HTML attachment manifest")
-    return normalize_manifest_resources(value.get("attachments"), project_root.name)
+    return normalize_manifest_resources(value.get("attachments"), owner or folder_owner(project_root))
 
 def add(session, store, root, operation_id, project, request):
     from .models import ObjectRecord
@@ -56,6 +62,8 @@ def add(session, store, root, operation_id, project, request):
     if record.size_bytes < 1 or not store.matches(digest, record.size_bytes):
         raise ValueError("HTML attachment object failed verification")
     validate_html_file(store.path(digest))
+    from .html_pages import check_live_page
+    check_live_page(store.path(digest))  # a live page's stub (protocol/html-live-pages.md 1)
     entries = attachments(root / project)
     for entry in entries:
         if entry["path"].casefold() == resource["path"].casefold():
@@ -73,7 +81,7 @@ def materialize(store, workspace, project):
     page replaces a copy of the same path that a PDF's build inputs brought into the workspace,
     so a page changed on Fedora is in the next build even while a Mac still uploads its old copy.
     """
-    for entry in attachments(workspace / project):
+    for entry in attachments(workspace / project, project):
         if not store.matches(entry["object"], entry["bytes"]):
             raise ValueError("HTML attachment object failed verification: " + entry["path"])
         destination = workspace / entry["path"]

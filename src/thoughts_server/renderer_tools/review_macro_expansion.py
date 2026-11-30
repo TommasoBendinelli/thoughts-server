@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
-"""Expand simple local TeX macros in review spans, with byte provenance.
+r"""Expand simple local TeX macros in review spans, with byte provenance.
 
 This is deliberately restricted to ordinary newcommand parameter substitution.
 Unknown definitions, optional defaults, catcode changes, and recursive macros
 remain unsupported rather than receiving a guessed text placement.
+
+One step further, never a guess at text: a command defined plainly but not
+expandable here (a style's \icmltitle), or one that a file including this one
+defines (a section fragment's main.tex, or a style it loads), is placed as one box
+of whatever it prints, as \ref is.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -35,6 +40,7 @@ def expand_review_macros(raw: bytes, scanner, *, source_id='', sources=None,
     from .review_macro_definitions import macro_definitions
     text = raw.decode()
     replacements = []
+    boxed = []
     for a,b,reason in scanner.uncovered:
         if not reason.startswith('opaque command '): continue
         name = reason.removeprefix('opaque command ')
@@ -43,7 +49,21 @@ def expand_review_macros(raw: bytes, scanner, *, source_id='', sources=None,
         if not any(start <= a < end or a <= start < end <= b
                    for _key,start,end,_macro in scanner.targets): continue
         definition = macro_definitions(raw, source_id, sources or {}, a, definitions).get(name)
-        if definition is None: continue
+        if definition is None or not definition.expandable:
+            # A command defined plainly but not expandable here (\icmltitle in its style), or
+            # one a file that includes this one defines (main.tex for a section fragment): its
+            # output is placed as one box, as \ref's is, never guessed as text.
+            count = (definition.count if definition is not None
+                     else including_command_arity(name, source_id, sources or {}))
+            if count is not None and (a, b) not in scanner.unrendered_commands:
+                match = COMMAND.match(text, a); cursor = match.end()
+                for _ in range(count):
+                    arg = group(text, cursor, len(text))
+                    if not arg: break
+                    cursor = arg[3]
+                else:
+                    if cursor == b: boxed.append((a, b))
+            continue
         count, body = definition.count, definition.body
         match = COMMAND.match(text,a); cursor = match.end()
         args=[]
@@ -59,6 +79,12 @@ def expand_review_macros(raw: bytes, scanner, *, source_id='', sources=None,
         shift = len(text) if external else 0
         values = _macro_tokens(token_text, body[1] + shift, body[2] + shift, args)
         replacements.append((a, cursor, values, definition if external else None))
+    if boxed:
+        placed = set(boxed)
+        scanner.uncovered = [entry for entry in scanner.uncovered if (entry[0], entry[1]) not in placed]
+        for a, b in boxed:
+            scanner.leaves.append((a, b))
+            scanner.atomic_text.add((a, b))
     if not replacements: return None
     output=[];pieces=[];changes=[];written=0;cursor=0
     def append(a,b,generated=None):
@@ -210,3 +236,88 @@ def remap_report(original, expansion, generated, report, original_targets, sourc
         cursor = edge
     report['source_line_map'] = lines
     return report
+
+
+# \newcommand{\name}[n], \DeclareRobustCommand\name[n]… (n absent: 0); a following [ is an
+# optional argument's default, whose call form is not known here.
+_DEFINITION = re.compile(
+    r'\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand)\*?\s*'
+    r'(?:\{\s*\\([A-Za-z@]+)\s*\}|\\([A-Za-z@]+))\s*(?:\[\s*([0-9])\s*\])?\s*(\[)?')
+_INCLUDE = re.compile(r'\\(?:input|include|subfile)\s*\{([^{}]*)\}')
+_PACKAGE = re.compile(r'\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}')
+_COMMENT = re.compile(r'(?<!\\)%')
+_INDEXES: list[tuple[tuple, dict]] = []
+
+
+def _uncommented(text: str, at: int) -> bool:
+    line = text.rfind('\n', 0, at) + 1
+    return not _COMMENT.search(text, line, at)
+
+
+def _index(sources: dict[str, bytes]) -> dict:
+    """Who includes whom, the packages each file loads and the commands each defines;
+    built once per sources mapping."""
+    from .review_source_staging import resolve_include
+    # The same mapping holding the same texts (a mapping can change between calls).
+    signature = tuple(sorted((path, id(raw)) for path, raw in sources.items()))
+    for known, index in _INDEXES:
+        if known == signature:
+            return index
+    includers: dict[str, set[str]] = {}
+    packages: dict[str, set[str]] = {}
+    defined: dict[str, dict[str, set]] = {}
+    for path, raw in sources.items():
+        if not path.endswith(('.tex', '.sty')):
+            continue
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        for match in _INCLUDE.finditer(text):
+            if _uncommented(text, match.start()):
+                child = resolve_include(path, match[1], sources)
+                if child and child != path:
+                    includers.setdefault(child, set()).add(path)
+        for match in _PACKAGE.finditer(text):
+            if _uncommented(text, match.start()):
+                for name in match[1].split(','):
+                    name = name.strip()
+                    resolved = resolve_include(path, name if name.endswith('.sty') else name + '.sty', sources) if name else None
+                    if resolved:
+                        packages.setdefault(path, set()).add(resolved)
+        for match in _DEFINITION.finditer(text):
+            if _uncommented(text, match.start()):
+                arity = 'optional' if match[4] else int(match[3] or 0)
+                defined.setdefault(path, {}).setdefault(match[1] or match[2], set()).add(arity)
+    index = {'includers': includers, 'packages': packages, 'defined': defined}
+    _INDEXES.append((signature, index))
+    del _INDEXES[:-4]
+    return index
+
+
+def including_command_arity(name: str, source_id: str, sources: dict[str, bytes]) -> int | None:
+    """The argument count of ``\\name`` as the files that include ``source_id`` (at any depth),
+    or the styles they load, define it; None when none does, when they disagree, or when it
+    takes an optional argument. The file itself and what it loads are not searched: there
+    macro_definitions decides."""
+    if not source_id or not sources:
+        return None
+    index = _index(sources)
+    ancestors: list[str] = []
+    seen = {source_id}
+    frontier = [source_id]
+    while frontier and len(seen) < 64:
+        parents = [parent for child in frontier for parent in sorted(index['includers'].get(child, ())) if parent not in seen]
+        seen.update(parents)
+        ancestors.extend(parents)
+        frontier = parents
+    files = list(ancestors)
+    for ancestor in ancestors:
+        files.extend(sorted(index['packages'].get(ancestor, ())))
+    arities = set()
+    for path in files:
+        arities |= index['defined'].get(path, {}).get(name, set())
+    if len(arities) != 1:
+        return None
+    arity = next(iter(arities))
+    return arity if isinstance(arity, int) and 0 <= arity <= 9 else None

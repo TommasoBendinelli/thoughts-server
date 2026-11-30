@@ -1,28 +1,35 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- SPDX-FileCopyrightText: 2026 Tommaso Bendinelli -->
 
-# A docs folder's HTML pages
+# A source folder's HTML pages
 
-Status: version 1 (2026-11-09). Capability `html_pages_v1`. Server: `src/thoughts_server/html_pages.py`;
+Status: version 1 (2026-11-09); a Project's default folder has pages too since 2026-11-24. Capability `html_pages_v1`. Server: `src/thoughts_server/html_pages.py`;
 writer: `clients/thoughts-cli` (`thoughts_cli/html_pages.py`, `add-html-page`); Mac:
 `thoughts-desktop tools/publisher/htmlpages.cpp`.
 
 ## 1. Model
 
-An HTML page is one self-contained UTF-8 file of a connected `docs-*` folder:
+An HTML page is one self-contained UTF-8 file of a source folder of a Library Project: a connected
+`docs-*` folder or the Project's default folder (`.thoughts/projects/<64 hex>/default`, the folder of
+notes made without a docs folder):
 
 ```
-docs-<folder>/tex/support/html/<name>.html      name: [A-Za-z0-9][A-Za-z0-9_.-]{0,122}\.html
+<folder>/tex/support/html/<name>.html      name: [A-Za-z0-9][A-Za-z0-9_.-]{0,122}\.html
+docs-concepts-a6fe5d/tex/support/html/irt.html
+.thoughts/projects/c7623d93…d0e0f/default/tex/support/html/prompts.html
 ```
+
+`<folder>` is always the folder's full docs-root path, so a link names the same page on every device.
 
 A note of that folder links it with `\href{thoughts-html:<path>}{text}` (Markdown
 `[text](thoughts-html:<path>)`), and Thoughts opens it in the sandboxed viewer (no network, forms,
 frames or storage; `docs/HTML_ATTACHMENTS.md`). Only pages of the note's own folder resolve: a
-PDF's source artifact carries the pages of its folder.
+PDF's source artifact carries the pages of its folder. A page may instead be *live*, a stub naming an
+address readers load (`html-live-pages.md`).
 
 - **Bytes** are an object (`POST /v1/objects`, at most 100 MB, UTF-8). They are never a canonical
   source: no merges, no source history.
-- **The folder's list** is the HTML attachment manifest `docs-<folder>/tex/support/thoughts_html_attachments.txt`
+- **The folder's list** is the HTML attachment manifest `<folder>/tex/support/thoughts_html_attachments.txt`
   (`{"schema_version": 1, "attachments": [{kind: "html_attachment", path, sha256, object, bytes}]}`). It is a
   canonical source, so every device receives it with the folder's other sources. Only the server writes it
   (`POST /v1/html-pages`, and the older Library action `import_html`); clients never publish it.
@@ -42,17 +49,22 @@ PDF's source artifact carries the pages of its folder.
 
 ## 2. API
 
-`GET /v1/html-pages[?folder=docs-<folder>]`
+`GET /v1/html-pages[?folder=<folder>]`
 
 ```json
-{"pages": [{"path": "docs-x/tex/support/html/a.html", "folder": "docs-x", "sha256": "…", "size_bytes": 1234}],
+{"pages": [{"path": "docs-x/tex/support/html/a.html", "folder": "docs-x", "sha256": "…", "size_bytes": 1234, "title": "Training curves"}],
  "unlisted_pages": [{"path": "…", "folder": "docs-x", "sha256": "…", "size_bytes": 1, "targets": ["x.pdf"]}]}
 ```
+
+`title` is the text of the page's first `<title>` within its first 256 KiB (entities decoded, white space
+collapsed, at most 200 characters), left out when it has none; a reader names the page by it, as the
+desktop Library does, and by its file name otherwise. Live pages and snapshots also carry the facts of
+protocol/html-live-pages.md 4.
 
 Without `folder`, the pages of every folder (no `unlisted_pages`). With `folder`, also the pages that
 only the folder's latest build-input snapshots carry (a Mac that has not listed them yet): they
 exist, and a link to them works, but they are not in the list. `422 invalid_folder` for a name that
-is not `docs-*`.
+is neither a `docs-*` folder nor a default folder.
 
 `POST /v1/html-pages`
 
@@ -67,7 +79,7 @@ is not `docs-*`.
   page's current object in the list, `null` when the list has none.
 - A change whose page already has `sha256` is done and skipped (a retry). Any other `base_sha256`
   mismatch refuses the request: `409 html_page_changed` with `path` and `current_sha256`.
-- `422 invalid_folder` (not a connected source folder of a Library Project), `422 invalid_html_page_path`
+- `422 invalid_folder` (not a source folder of a Library Project), `422 invalid_html_page_path`
   (another path, or a name that differs from a listed one only in case), `409 html_page_object_unavailable`
   (object missing), `422 invalid_html_page` (empty, over 100 MB or not UTF-8), `422 invalid_request`.
 - Answer: `{"folder", "changed": [paths], "pages": [the folder's pages]}`.
@@ -88,7 +100,8 @@ suggestion?}`. Links already in the source are not checked.
 destination folder every page of the origin folder that the moved files link
 (`thoughts-html:docs-<origin>/tex/support/html/<name>.html`), with the same object, and rewrites
 those links to `docs-<destination>/...`. The plan shows them as `html_pages` (`source`,
-`destination`, `sha256`, `bytes`) and its digest covers which pages move. The origin keeps its pages:
+`destination`, `sha256`, `bytes`) and its digest covers which pages move. A default folder's pages move the
+same way (`thoughts-html:.thoughts/projects/<id>/default/...`). The origin keeps its pages:
 a Mac lists again a page only the server removed (table below). Links to a page the origin has
 neither listed nor built stay as they are, with a warning. Capability `library_project_source_folder_v1`.
 

@@ -1,0 +1,23 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Tommaso Bendinelli -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#f6f6f3" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141518" media="(prefers-color-scheme: dark)">
+  <title>Connect to Thoughts</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="js/connect.js"></script>
+</head>
+<body>
+  <!-- An invite link (protocol/app-sign-in.md): connect.html#server=…&username=…&invite=…
+       The fragment never reaches the server; js/connect.js reads it. -->
+  <div id="app"><div class="boot" role="status"><span class="spinner" aria-hidden="true"></span>Loading…</div></div>
+  <noscript><p class="boot">This page needs JavaScript to read the invite in its address.</p></noscript>
+</body>
+</html>

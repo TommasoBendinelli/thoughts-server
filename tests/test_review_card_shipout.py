@@ -451,6 +451,89 @@ def test_card_with_unknown_command_stays_unresolved():
     assert any(item["reason"] == "opaque command mysteriousmacro" for item in report["uncovered"])
 
 
+# A figure with link areas drawn over it (Thoughts notes link a figure's parts to sections).
+LINKED_FIGURE = (
+    "\\begin{figure}[h]\n\\centering\n"
+    "\\includegraphics[width=0.6\\linewidth]{figure.png}%\n"
+    "\\llap{\\raisebox{0.3\\linewidth}{\\hypertarget{figure-top}{}}}%\n"
+    "\\llap{\\raisebox{0.1\\linewidth}{\\hyperref[sec:layer]{\\rule{0pt}{0.1\\linewidth}\\hspace{0.2\\linewidth}}}\\hspace{0.2\\linewidth}}\n"
+    "\\caption{The searcher reads the hidden states; click a layer to see inside it.}\\label{fig:linked}\n"
+    "\\end{figure}"
+)
+
+
+def test_card_with_figure_link_areas_is_instrumented():
+    # \llap, \raisebox, \hyperref[label]{...} and \rule draw link areas over a figure:
+    # they hold no answer text and must not leave the card unavailable (27 Nov 2026).
+    text = "Before.\n" + span(ALL_REDUCE, "The searcher writes queries.\n\n" + LINKED_FIGURE + "\nAfter the figure.")
+    _, report = instrument_source(text.encode())
+    assert "card:" + ALL_REDUCE + ":0" in {m["key"] for m in report["markers"]}
+    assert not report["unresolved"]
+    assert not [item for item in report["uncovered"] if item["reason"].startswith("opaque")]
+
+
+def test_text_in_overlay_boxes_is_answer_text():
+    body = r"A \llap{left} \rlap{right} \raisebox{1ex}[0pt][0pt]{raised} \hyperref[sec:x]{linked} line."
+    text = "Before.\n" + span(ALL_REDUCE, body)
+    _, report = instrument_source(text.encode())
+    assert not report["unresolved"]
+    raw = text.encode()
+    words = {raw[s["source_start"]:s["source_end"]].decode() for s in report["render_segments"]}
+    assert {"left", "right", "raised", "linked"} <= words
+    assert not words & {"1ex", "0pt", "sec:x"}
+
+
+def test_hyperref_without_a_label_stays_opaque():
+    # \hyperref{url}{category}{name}{text} begins with a URL: never scanned as text.
+    text = "Before.\n" + span(ALL_REDUCE, r"See \hyperref{https://example.org/a}{sec}{intro}{the start}.")
+    _, report = instrument_source(text.encode())
+    assert report["unresolved"] == ["card:" + ALL_REDUCE + ":0"]
+    assert any(item["reason"] == "opaque command hyperref" for item in report["uncovered"])
+
+
+def test_card_with_figure_link_areas_compiles_into_complete_regions(tmp_path):
+    if not all(shutil.which(name) for name in ("latexmk", "pdflatex", "qpdf")):
+        pytest.skip("real LaTeX toolchain required")
+    project = tmp_path / "docs-fixture"
+    source = project / "tex/source/cards.tex"
+    source.parent.mkdir(parents=True)
+    # A small grey PNG stands in for the figure.
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    pixels = b"".join(b"\x00" + b"\x80" * 8 for _ in range(8))
+    (source.parent / "figure.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 0, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+    raw = (
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\usepackage{hyperref}\n"
+        "\\providecommand{\\ReviewCardMaskStart}[2]{}\n"
+        "\\providecommand{\\ReviewCardMaskEnd}[2]{}\n"
+        "\\begin{document}\nOutside the answer.\n\n"
+        + span(ALL_REDUCE, "The searcher writes queries.\n\n" + LINKED_FIGURE + "\nAfter the figure.")
+        + "\nAfter the answer.\n\\section{Layer}\\label{sec:layer}\nInside a layer.\n\\end{document}\n"
+    ).encode()
+    source.write_bytes(raw)
+    from test_shipout_placements import register_project
+    register_project(tmp_path, project, 'tex/source/cards.tex')
+    build = compile_source(tmp_path, project, "cards.tex", run=_run)
+    path = "docs-fixture/tex/source/cards.tex"
+    publisher = publisher_for(tmp_path, raw, path)
+    record = SimpleNamespace(directory=build.pdf.parent, mapping={"pdf_name": build.pdf.name})
+    fragments = publisher._build_review_card_fragments(record, [{"source_file": path, "synctex_path": path}], {})
+    regions = fragments[(ALL_REDUCE, "0")]
+    with pdfplumber.open(build.pdf) as document:
+        page = document.pages[0]
+        selected = " ".join(page.crop((r["left"] * page.width - .05, r["top"] * page.height - .05,
+                                       r["right"] * page.width + .05, r["bottom"] * page.height + .05)).extract_text()
+                            for r in regions)
+    assert regions and "searcher" in selected and "layer" in selected and "figure." in selected
+    assert "Outside" not in selected and "After the answer" not in selected
+
+
 PICTURE = (r"\begin{center}\setlength{\unitlength}{1cm}\begin{picture}(4,1.5)" "\n"
            r"  \put(0,0){\framebox(1.5,1){\shortstack{draft\\ block}}}\put(1.5,0.5){\vector(1,0){1}}" "\n"
            r"  \multiput(2.5,0)(0.5,0){2}{\framebox(0.5,1){}}\put(3,1.2){\circle{0.2}}\thicklines\put(0,1.4){\line(1,0){4}}" "\n"

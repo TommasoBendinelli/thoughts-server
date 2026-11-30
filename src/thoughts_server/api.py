@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from pathlib import Path
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from urllib.parse import urlencode
@@ -26,7 +27,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.middleware import gzip as starlette_gzip
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
@@ -35,8 +36,14 @@ from sqlalchemy.orm import Session
 from . import __version__
 from .agent_notes import AGENT_NOTES_CHANNEL
 from .agent_notes import ANSWER_BY_CAPABILITY as AGENT_NOTE_ANSWER_BY_CAPABILITY
+from .agent_notes import TEXT_PAGES_CAPABILITY as AGENT_NOTE_TEXT_PAGES_CAPABILITY
 from .agent_notes import CAPABILITY as AGENT_NOTES_CAPABILITY
 from .agent_notes import LISTENING_CAPABILITY as AGENT_NOTE_LISTENING_CAPABILITY
+from .agent_notes import LINK_TARGETS_CAPABILITY as AGENT_NOTE_LINK_TARGETS_CAPABILITY
+from .agent_notes import OVERLAY_LINKS_CAPABILITY as AGENT_NOTE_OVERLAY_LINKS_CAPABILITY
+from .agent_notes import ASKED_PAGES_CAPABILITY as AGENT_NOTE_ASKED_PAGES_CAPABILITY
+from .agent_notes import COPY_FOR_AGENT_CAPABILITY as AGENT_NOTE_COPY_FOR_AGENT_CAPABILITY
+from .reading_overlays import MARK_NOTES_CAPABILITY as READING_OVERLAY_MARK_NOTES_CAPABILITY
 from .agent_notes import LINKS_CAPABILITY as AGENT_NOTE_LINKS_CAPABILITY
 from .agent_notes import REPLY_PHOTOS_CAPABILITY as AGENT_NOTE_REPLY_PHOTOS_CAPABILITY
 from .agent_notes import REPLY_SOURCES_CAPABILITY as AGENT_NOTE_REPLY_SOURCES_CAPABILITY
@@ -46,6 +53,7 @@ from .agent_notes import RESPONDER_CAPABILITY as AGENT_NOTE_RESPONDER_CAPABILITY
 from .agent_notes import MENTAL_MODEL_CAPABILITY
 from .agent_notes import RULES_CAPABILITY as AGENT_NOTE_RULES_CAPABILITY
 from .agent_notes import WAKERS_CAPABILITY as AGENT_NOTE_WAKERS_CAPABILITY
+from .agent_notes import CHANGES_CAPABILITY as AGENT_NOTE_CHANGES_CAPABILITY
 from .agent_notes import register_agent_note_routes
 from .agent_proposals import (
     AgentProposalError,
@@ -58,11 +66,12 @@ from .agent_proposals import (
 )
 from .auth import authenticate, install_bootstrap_devices, retire_guessable_internal_tokens
 from .auth_limits import AuthFailureLimiter
+from . import app_sign_in, web_logins
 from .build_inputs import (
     BuildInputError,
     latest_build_input_snapshot,
     latest_build_input_identities,
-    register_build_input_snapshot,
+    register_device_build_inputs,
 )
 from .builds import (
     BUILD_OUTPUT_CHUNK_BYTES,
@@ -80,6 +89,11 @@ from .builds import (
     read_render_state,
     render_status,
 )
+from .server_agents import AGENT_DEVICE_ID as SERVER_AGENT_DEVICE_ID
+from .server_agents import CAPABILITY as SERVER_AGENTS_CAPABILITY
+from .server_agents import ServerAgents
+from .server_agents.bridge import SCOPE_KEY as SERVER_AGENT_SCOPE
+from .server_agents.routes import register_server_agent_routes
 from .standalone_validation import (
     StandaloneValidationRecord, StandaloneValidationRequest, StandaloneValidations,
 )
@@ -101,6 +115,11 @@ from .library_url_imports import CAPABILITY as LIBRARY_IMPORT_PDF_CAPABILITY
 from .new_source_folders import CAPABILITY as LIBRARY_PROJECT_SOURCE_FOLDER_CAPABILITY
 from .pending_card_moves import CAPABILITY as REVIEW_CARD_PENDING_MOVES_CAPABILITY
 from .push import PushService, register_push_routes
+from . import app_updates
+from .reading_overlays import CAPABILITY as READING_OVERLAYS_CAPABILITY
+from .reading_overlays import overlay_document_id, register_reading_overlay_routes
+from .review_drafts import CAPABILITY as REVIEW_DRAFTS_CAPABILITY
+from .review_drafts import REVIEW_DRAFTS_CHANNEL, register_review_draft_routes
 from .review_card_merge import CAPABILITY as REVIEW_CARD_MERGE_CAPABILITY
 from .review_card_merge import PDF_CAPABILITY as REVIEW_CARD_MERGE_PDF_CAPABILITY
 from .models import (
@@ -187,6 +206,7 @@ from .schemas import (
     TraceEventPage,
     TraceSnapshot,
 )
+from .project_links import ProjectLinkRefused
 from .server_summary import collect_build_activity, collect_runtime_summary
 from .sources import (
     DeviceSequenceAssigned,
@@ -247,6 +267,8 @@ GZIP_EXCLUDED_CONTENT_TYPES = (
     "application/pdf",
     "application/zstd",
     DELTA_MEDIA_TYPE,
+    # An APK is a ZIP archive (app_updates).
+    app_updates.APK_MEDIA_TYPE,
 )
 # An upload's bytes are handed to a worker thread (hash and disk write) in pieces of this size.
 UPLOAD_WRITE_BYTES = 1024 * 1024
@@ -260,6 +282,9 @@ REMOVED_FEATURE_MESSAGES = {
         "Review-card generation was removed from the server. Create review cards from a client."
     ),
 }
+
+# The web app's files (protocol/web-app.md), served at /app/.
+WEB_ROOT = Path(__file__).with_name("web")
 
 SERVER_CAPABILITIES = [
     "permanent_document_identity_v1",
@@ -309,20 +334,43 @@ SERVER_CAPABILITIES = [
     "document_feedback_kinds_v1",
     # Pencil drawings on a page, on the PDF they were drawn on (protocol/document-feedback.md 10).
     "document_feedback_drawing_v1",
+    # A drawing in an HTML attachment, made on a snapshot of the page (document-feedback.md 10.1).
+    "document_feedback_html_drawing_v1",
     # Text boxes typed on a page, on the PDF they were typed on (protocol/document-feedback.md 11).
     "document_feedback_text_v1",
+    # Pictures added to a comment: uploaded objects kept with the record (protocol/document-feedback.md 12).
+    "document_feedback_pictures_v1",
+    # document-feedback.md 14: "starred" is validated, kept with its author on shared Projects,
+    # shown and set in Thoughts Web, and listed by the agent tools.
+    "document_feedback_star_v1",
     # A docs folder's interactive HTML pages: GET/POST /v1/html-pages (protocol/html-pages.md).
     "html_pages_v1",
+    # Live pages (a stub naming an address readers load) and their snapshots; the page listing
+    # says which pages are live (live_url) and which are snapshots (protocol/html-live-pages.md).
+    "html_live_pages_v1",
     # Publish/Unpublish Project documents; cards of unpublished documents are
     # not offered for review (protocol/project-document-publication.md).
     "project_document_publication_v1",
     # Retire/restore review cards as review-event queue actions (protocol/review-card-retire.md).
     "review_card_retire_v1",
+    # Thoughts retires a card whose whole passage was removed from its note and restores it
+    # when the passage is back: retire/restore events of origin thoughts-passage-check
+    # (protocol/review-card-retire.md section 9).
+    "review_card_auto_retire_v1",
     # Knowledge cards and project cards: set_review_kind review events, a card's review_kind,
     # a Project's review_kind and its set_review_kind action (protocol/review-card-kinds.md).
     "review_card_kinds_v1",
     # Claude Code / Codex conversations linked to a Project (protocol/agent-conversations.md).
     "agent_conversations_v1",
+    # A Project shared with another Library on this server: a linked copy, the owner's structure
+    # (protocol/project-links.md); GET /v1/project-links lists the Library's links.
+    "project_links_v1",
+    # Comment threads of a shared Project's documents cross between the two Libraries; a copy
+    # names who made it in shared_author (protocol/project-links.md 15).
+    "project_link_comments_v1",
+    # So do the comments of its documents made with "Comment…" (document feedback of kind "other"),
+    # a copy naming who made it in shared_author (protocol/project-links.md 15.5).
+    "project_link_feedback_comments_v1",
     "compiler_review_placement_v3",
     "annotation_anchor_v1",
     "conditional_render_check_v1",
@@ -364,9 +412,18 @@ SERVER_CAPABILITIES = [
     # The user chooses which agent answers a note's replies: PUT /v1/agent-notes/{id}/answer-by,
     # answer_by and candidates in GET /v1/agent-notes/{id}/listening.
     AGENT_NOTE_ANSWER_BY_CAPABILITY,
+    # A page the user sends may be words alone, without an image, and so may the replies to it.
+    AGENT_NOTE_TEXT_PAGES_CAPABILITY,
     # Reply wakers wake the session a reply or page belongs to: /v1/agent-notes/wakers, wake in listening
     # answers, wake_target in handling records, POST /v1/agent-notes/handling/{id}/handover.
     AGENT_NOTE_WAKERS_CAPABILITY,
+    # A desktop app waits for the next note or reply without being a listener: GET /v1/agent-notes/changes.
+    AGENT_NOTE_CHANGES_CAPABILITY,
+    # The web app at /app/ and its username-and-password sign-in, /v1/web/* (protocol/web-app.md).
+    web_logins.CAPABILITY,
+    # Apps sign in with the same username and password and get their own device tokens; invites,
+    # the connect page /app/connect.html, the list of signed-in devices (protocol/app-sign-in.md).
+    app_sign_in.CAPABILITY,
     # Script-free HTML editions of source documents beside their PDFs (docs/html-edition.md):
     # html_status/html_edition_sha256 on publications, GET /v1/html-editions/{pdf_sha256},
     # cards and comments created in the HTML view, feedback with view "html".
@@ -390,6 +447,32 @@ SERVER_CAPABILITIES = [
     # /v1/review-card-pending-moves: a card move onto a pending agent proposal's text waits for the
     # proposal and is made when the user accepts it (protocol/review-card-pending-moves.md).
     REVIEW_CARD_PENDING_MOVES_CAPABILITY,
+    # A \PdfLink anchor may be a named destination of the target PDF (equation.1, figure.caption.3,
+    # subsection.2.1, appendix.A, cite.key) or page.N; GET /v1/pdf-anchors lists a PDF's anchors
+    # (protocol/pdf-links.md).
+    "pdf_link_named_destinations_v1",
+    # Agent note links to a place in a PDF: thoughts-pdf-link hrefs may carry rect (the passage), and
+    # POST /v1/pdf-locate finds a quote or an anchor of a Library PDF (protocol/agent-notes.md).
+    AGENT_NOTE_LINK_TARGETS_CAPABILITY,
+    # An agent's reading guide over a Library PDF: reading_overlay records (read/skim/skip/note marks with
+    # comments) and /v1/reading-overlays, which places marks by quote, range or anchor
+    # (protocol/reading-overlays.md).
+    READING_OVERLAYS_CAPABILITY,
+    # An agent note's link may be a reading overlay's open_url (thoughts://open/document?document_id=…&overlay=…):
+    # the phone and the Mac open the document on the Overlay tab, on that overlay (protocol/agent-notes.md).
+    AGENT_NOTE_OVERLAY_LINKS_CAPABILITY,
+    # A page the user sends may name one session (origin.conversation_id): a question about a mark of the
+    # reading overlay it made. That session is covered and woken first (protocol/agent-notes.md).
+    AGENT_NOTE_ASKED_PAGES_CAPABILITY,
+    # A reading overlay mark may carry note_id: its explanation as an agent note of origin.kind overlay_mark,
+    # which no inbox, list or push carries; readers show it in the mark's popup (protocol/reading-overlays.md).
+    READING_OVERLAY_MARK_NOTES_CAPABILITY,
+    # Thoughts' Send to Agent: a page with origin.copy_for_agent carries Copy for agent's text as is, up to 60000
+    # characters in its message (protocol/agent-notes.md, "Copy for agent's text").
+    AGENT_NOTE_COPY_FOR_AGENT_CAPABILITY,
+    # A review card's before step (tags and note) shared live between the devices while it is answered:
+    # /v1/review-drafts, with a changes long poll; not part of the Library (protocol/review-drafts.md).
+    REVIEW_DRAFTS_CAPABILITY,
 ]
 
 # Uvicorn owns the server process logging configuration.  Using its configured
@@ -446,6 +529,11 @@ def coded_operation_rejection(error: Exception) -> JSONResponse | None:
     return JSONResponse(status_code=409, content={"detail": str(error), "error_code": code})
 
 
+def project_link_refusal(error) -> JSONResponse:
+    """409 for a member's change that only a shared Project's owner may make (protocol/project-links.md 3)."""
+    return JSONResponse(status_code=409, content={"detail": str(error), "error_code": error.error_code})
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     active_settings = settings or Settings.from_env()
     active_settings.ensure_directories()
@@ -479,7 +567,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Content-free pings to the phones when agent notes arrive (protocol/push.md): on only when the FCM
     # credentials load now, and only then is push_fcm_v1 advertised.
     push = PushService(active_settings, database)
-    capabilities = [*SERVER_CAPABILITIES, *push.capabilities]
+    capabilities = [*SERVER_CAPABILITIES, *push.capabilities, "problem_reports_v1", app_updates.CAPABILITY]
     standalone_validations = StandaloneValidations(active_settings, object_store, database.session_factory)
     proposal_worker = AgentProposalWorker(active_settings, database.session_factory, object_store)
     # Answers of the Library listings, each kept while the Library's change key
@@ -726,6 +814,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.warm_sync_plan = warm_sync_plan
         trace_event_broker.start(database.engine)
         push.start()
+        # Server agent sessions (protocol/server-agents.md): their worker thread, their bridge into the app.
+        app.state.server_agents.start(asyncio.get_running_loop())
         if active_settings.warm_sync_plan_at_startup:
             def warm_in_background() -> None:
                 started = time.perf_counter()
@@ -741,6 +831,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await app.state.server_agents.aclose()
             trace_event_broker.close()
             preview_jobs.close()
             await asyncio.to_thread(standalone_validations.close)
@@ -880,6 +971,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limiter=auth_limiter,
         token_is_valid=token_is_valid,
         object_limit_bytes=active_settings.max_object_bytes,
+        # An APK upload (app_updates) answers its own 413 at its limit; the guard stays just above it.
+        path_limits={
+            app_updates.UPLOAD_PATH: active_settings.app_updates_max_bytes + app_updates.WRITE_BYTES,
+        },
     )
 
     def session_dependency():
@@ -913,13 +1008,249 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if retry_after is not None:
             raise too_many_failures(retry_after)
         device = authenticate(session, token)
+        if device is not None and device.id == SERVER_AGENT_DEVICE_ID and not request.scope.get(
+                SERVER_AGENT_SCOPE):
+            # The server agents' token works only on their in-process bridge (server_agents/bridge.py).
+            device = None
         if device is None:
             auth_limiter.forget_success(client, digest)
             auth_limiter.record_failure(client)
             raise HTTPException(status_code=401, detail="Invalid device token")
+        if device.id.startswith(web_logins.WEB_DEVICE_PREFIX):
+            # A browser session ends SESSION_LIFETIME after its sign-in (protocol/web-app.md).
+            opened = session.get(web_logins.WebSession, device.id)
+            if opened is not None and web_logins.session_expired(opened):
+                record = session.get(Device, device.id)
+                if record is not None:
+                    record.enabled = False
+                    session.commit()
+                raise HTTPException(status_code=401, detail="The web session has ended; sign in again")
         auth_limiter.record_success(client, digest)
         request.state.device_id = device.id
         return device
+
+    # ---- The web app and its sign-in (protocol/web-app.md) ----
+    # Stricter than device tokens: 5 wrong passwords from one address in 15 minutes, or 20 for one
+    # username from anywhere in an hour, and logins from there (or for it) wait 15 minutes.
+    web_login_limiter = AuthFailureLimiter(max_failures=5, window_seconds=900, lockout_seconds=900)
+    web_username_limiter = AuthFailureLimiter(max_failures=20, window_seconds=3600, lockout_seconds=900)
+    no_store = {"Cache-Control": "no-store"}
+
+    def web_library() -> dict[str, str]:
+        return {"id": active_settings.library_id, "name": active_settings.library_id}
+
+    def sign_in_limits(request: Request, username: str | None) -> None:
+        """429 while the address, or the username, is locked out of signing in."""
+        client = request.client.host if request.client else "unknown"
+        retry_after = web_login_limiter.retry_after(client)
+        if retry_after is None and username is not None:
+            retry_after = web_username_limiter.retry_after(f"user:{username}")
+        if retry_after is not None:
+            raise too_many_failures(retry_after)
+
+    def checked_sign_in(request: Request, session: Session, username: str | None, password: str | None,
+                        invite: str | None, new_password: str | None) -> web_logins.WebLogin:
+        """The login a web login or an app sign-in opens, with its password or its invite
+        (protocol/web-app.md, protocol/app-sign-in.md); every refusal is an HTTPException."""
+        sign_in_limits(request, username)
+        try:
+            login = web_logins.sign_in(session, username or "", password=password, invite=invite,
+                                       new_password=new_password)
+        except web_logins.PasswordChecksBusy as error:
+            raise HTTPException(status_code=503, detail="Too many sign-ins at once; try again shortly",
+                                headers={"Retry-After": "5"}) from error
+        if login is None or username is None:
+            session.rollback()
+            client = request.client.host if request.client else "unknown"
+            web_login_limiter.record_failure(client)
+            if username is not None:
+                web_username_limiter.record_failure(f"user:{username}")
+            detail = web_logins.WRONG_PASSWORD if invite is None else web_logins.WRONG_INVITE
+            raise HTTPException(status_code=401, detail=detail, headers=no_store)
+        return login
+
+    def invite_base_url(request: Request) -> str:
+        """The server's public address for invite links: THOUGHTS_PUBLIC_BASE_URL when it is set,
+        else the scheme and host this request came to."""
+        if active_settings.public_base_url_configured:
+            return active_settings.public_base_url
+        return f"{request.url.scheme}://{request.url.netloc}"
+
+    @app.post("/v1/web/login", tags=["web"])
+    def web_login(
+        body: web_logins.WebLoginRequest,
+        request: Request,
+        session: Session = Depends(session_dependency),
+    ) -> JSONResponse:
+        """Open a browser session with a password, or an invite and a new password (protocol/web-app.md)."""
+        username = web_logins.normalize_username(body.username)
+        sign_in_limits(request, username)
+        problem = web_logins.credentials_problem(body.password, body.invite, body.new_password)
+        if problem is not None:
+            raise HTTPException(status_code=422, detail=problem)
+        login = checked_sign_in(request, session, username, body.password, body.invite, body.new_password)
+        device, token = web_logins.open_session(session, login, request.headers.get("user-agent", ""))
+        request.state.device_id = device.id
+        return JSONResponse(
+            {"token": token, "device_id": device.id, "username": login.username, "library": web_library()},
+            headers=no_store,
+        )
+
+    @app.get("/v1/web/session", tags=["web"])
+    def web_session(device: Device = Depends(current_device), session: Session = Depends(session_dependency)) -> JSONResponse:
+        opened = web_logins.session_of(session, device)
+        return JSONResponse(
+            {"device_id": device.id, "username": opened.username if opened else None, "web": opened is not None,
+             "library": web_library()},
+            headers=no_store,
+        )
+
+    @app.post("/v1/web/logout", status_code=204, tags=["web"])
+    def web_logout(device: Device = Depends(current_device), session: Session = Depends(session_dependency)) -> Response:
+        if web_logins.session_of(session, device) is None:
+            raise HTTPException(status_code=409, detail="Only a web session signs out here")
+        record = session.get(Device, device.id)
+        if record is not None:
+            record.enabled = False
+            session.commit()
+        return Response(status_code=204)
+
+    @app.post("/v1/web/password", status_code=204, tags=["web"])
+    def web_password(
+        body: web_logins.WebPasswordRequest,
+        request: Request,
+        device: Device = Depends(current_device),
+        session: Session = Depends(session_dependency),
+    ) -> Response:
+        """A web session changes its own login's password (current_password required); any other device
+        of the Library creates a login or sets a new password for it (username required)."""
+        try:
+            password = web_logins.check_new_password(body.password)
+        except web_logins.WebLoginError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        opened = web_logins.session_of(session, device)
+        if opened is not None:
+            client = request.client.host if request.client else "unknown"
+            retry_after = web_login_limiter.retry_after(client)
+            if retry_after is not None:
+                raise too_many_failures(retry_after)
+            try:
+                current = web_logins.authenticate_login(session, opened.username, body.current_password or "")
+            except web_logins.PasswordChecksBusy as error:
+                raise HTTPException(status_code=503, detail="Too many sign-ins at once; try again shortly",
+                                    headers={"Retry-After": "5"}) from error
+            if current is None:
+                web_login_limiter.record_failure(client)
+                raise HTTPException(status_code=403, detail="The current password is wrong")
+            username = opened.username
+        else:
+            username = web_logins.normalize_username(body.username)
+            if username is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="A username has 3 to 32 characters: lowercase letters, digits, '.', '_' or '-'",
+                )
+        web_logins.set_password(session, username, password)
+        # A new password ends the login's other sessions; this one stays.
+        web_logins.close_sessions(session, username, keep=device.id)
+        session.commit()
+        return Response(status_code=204)
+
+    app_sign_in.register_app_sign_in_routes(
+        app,
+        session_dependency=session_dependency,
+        current_device=current_device,
+        sign_in_limits=sign_in_limits,
+        checked_sign_in=checked_sign_in,
+        public_base_url=invite_base_url,
+        library=web_library,
+    )
+
+    from .project_sharing import register_project_sharing_routes
+
+    def record_sharing_failure(request: Request, username: str | None = None) -> None:
+        # An invitation link that names no invitation counts as a failed sign-in of the address; a wrong
+        # password for an existing account on the join page also counts for that username.
+        web_login_limiter.record_failure(request.client.host if request.client else "unknown")
+        if username is not None:
+            web_username_limiter.record_failure(f"user:{username}")
+
+    register_project_sharing_routes(
+        app,
+        current_device=current_device,
+        sign_in_limits=sign_in_limits,
+        record_failure=record_sharing_failure,
+        public_base_url=invite_base_url,
+        library_id=active_settings.library_id,
+    )
+
+    # Problem reports (protocol/problem-reports.md): one folder for the whole server.
+    from .problem_reports import ProblemReportStore, register_problem_report_routes
+
+    def report_username(session: Session, device_id: str) -> str | None:
+        from .models import LoginDevice
+
+        signed_in = session.get(LoginDevice, device_id)
+        if signed_in is not None:
+            return signed_in.username
+        opened = session.get(web_logins.WebSession, device_id)
+        return opened.username if opened is not None else None
+
+    register_problem_report_routes(
+        app,
+        store=ProblemReportStore(
+            active_settings.problem_reports_root or active_settings.state_root / "problem-reports",
+            quota_bytes=active_settings.problem_reports_quota_bytes,
+        ),
+        current_device=current_device,
+        session_dependency=session_dependency,
+        library_id=active_settings.library_id,
+        reader_library_id=active_settings.problem_reports_library or active_settings.library_id,
+        username_of=report_username,
+    )
+
+    # Android app updates (protocol/app-updates.md): this Library's own channel, in its own state folder.
+    app_updates.register_app_update_routes(
+        app,
+        channel=app_updates.AppUpdateChannel(
+            active_settings.app_updates_root or active_settings.state_root / "app-updates",
+            max_bytes=active_settings.app_updates_max_bytes,
+        ),
+        current_device=current_device,
+        session_dependency=session_dependency,
+    )
+
+    web_root = Path(WEB_ROOT).resolve()
+    web_media_types = {
+        ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+        ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
+        ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".map": "application/json",
+    }
+    web_headers = {
+        "Content-Security-Policy": (
+            "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+        "Cache-Control": "no-cache",
+    }
+
+    @app.get("/app", include_in_schema=False)
+    def web_app_root() -> Response:
+        return RedirectResponse("/app/", status_code=308)
+
+    @app.get("/app/{path:path}", include_in_schema=False)
+    def web_app_file(path: str) -> Response:
+        target = (web_root / (path or "index.html")).resolve()
+        media_type = web_media_types.get(target.suffix.lower())
+        if not target.is_relative_to(web_root) or not target.is_file() or media_type is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        return FileResponse(target, media_type=media_type, headers=web_headers)
 
     def stored_content_headers(sha256: str) -> dict[str, str]:
         """Headers for stored bytes, whose media type their uploader chose.
@@ -972,12 +1303,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         )
 
+    def served_capabilities() -> list[str]:
+        # Sharing between people needs the router's service (several Libraries, project_sharing.py).
+        from .project_sharing import CAPABILITY as PROJECT_SHARING
+        from .project_sharing import MANY_CAPABILITY as PROJECT_SHARING_MANY
+        served = list(capabilities)
+        if getattr(app.state, "project_sharing", None):
+            # A Project is shared with several people at once (protocol/project-links.md 16).
+            served += [PROJECT_SHARING, PROJECT_SHARING_MANY]
+        agents = getattr(app.state, "server_agents", None)
+        if agents is not None and agents.enabled:
+            served.append(SERVER_AGENTS_CAPABILITY)
+        return served
+
     @app.get("/v1/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         return HealthResponse(
             status="ok",
             version=__version__,
-            capabilities=capabilities,
+            capabilities=served_capabilities(),
             storage=server_storage_usage(),
         )
 
@@ -1070,8 +1414,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return HealthResponse(
             status="ready",
             version=__version__,
-            capabilities=capabilities,
+            capabilities=served_capabilities(),
             storage=server_storage_usage(),
+            access_contact=active_settings.access_contact,
         )
 
     @app.post("/v1/operations", response_model=BatchResult)
@@ -1417,6 +1762,114 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             source_format=row.source_format, manifest=manifest, **state,
         )
 
+    def named_publication(session: Session, filename: str | None,
+                          document_id: str | None) -> Publication | None:
+        """The Library's current PDF of that filename (.pdf optional) or document id, in any Project."""
+        if filename is not None:
+            publication = session.get(Publication, filename)
+            if publication is None and not filename.lower().endswith(".pdf"):
+                publication = session.get(Publication, filename + ".pdf")
+            return publication
+        if document_id is not None:
+            return session.scalars(select(Publication).where(Publication.document_id == document_id)
+                                   .order_by(Publication.filename)).first()
+        return None
+
+    @app.get("/v1/pdf-anchors")
+    def get_pdf_anchors(
+        pdf_sha256: str | None = Query(default=None),
+        filename: str | None = Query(default=None),
+        document_id: str | None = Query(default=None),
+        citations: bool = Query(default=False),
+        _device: Device = Depends(current_device),
+        session: Session = Depends(session_dependency),
+    ) -> JSONResponse:
+        """The anchors a \\PdfLink can name in one PDF (protocol/pdf-links.md): its doc-anchor:
+        annotations and named destinations, grouped, with page and label, and page.N."""
+        from . import pdf_anchors
+
+        def refused(status: int, code: str, detail: str) -> JSONResponse:
+            return JSONResponse(status_code=status, content={"detail": detail, "error_code": code})
+
+        if sum(value is not None for value in (pdf_sha256, filename, document_id)) != 1:
+            return refused(422, "invalid_pdf_anchor_request",
+                           "Name the PDF with exactly one of pdf_sha256, filename and document_id")
+        publication = named_publication(session, filename, document_id)
+        if publication is not None:
+            pdf_sha256 = publication.object_sha256
+        elif pdf_sha256 is None:
+            return refused(404, "pdf_not_found", f"The Library has no PDF {filename or document_id!r}")
+        digest = pdf_sha256.casefold()
+        if not SHA256_PATTERN.fullmatch(digest):
+            return refused(422, "invalid_pdf_anchor_request", "pdf_sha256 must be a SHA-256")
+        record = session.get(ObjectRecord, digest)
+        path = object_store.path(digest)
+        if record is None or not path.is_file():
+            return refused(404, "pdf_not_found", "The server stores no object with that SHA-256")
+        with path.open("rb") as stream:
+            # Readers accept a PDF whose header follows a few bytes of other data.
+            if b"%PDF-" not in stream.read(1024):
+                return refused(422, "not_a_pdf", "That object is not a PDF")
+        try:
+            value = pdf_anchors.cached_listing(path, digest, active_settings.state_root / "pdf-anchors")
+        except Exception as error:  # noqa: BLE001 - an unreadable PDF is the client's answer, not a 500.
+            return refused(422, "pdf_unreadable", f"The PDF cannot be read: {type(error).__name__}: {error}")
+        body = pdf_anchors.answer(value, citations=citations)
+        if publication is not None:
+            body = {**body, "filename": publication.filename, "document_id": publication.document_id}
+        return JSONResponse(body, headers={"Cache-Control": "no-cache"})
+
+    @app.post(
+        "/v1/pdf-locate",
+        description="Where a quote of its text or an anchor is in a Library PDF, for agent note links to "
+                    "a place in a PDF (protocol/agent-notes.md, Links to a place in a PDF): page (0-based), "
+                    "x, y and rect in PDF points from the bottom left of the page's crop box. Capability "
+                    "agent_note_link_targets_v1.",
+    )
+    def locate_in_pdf(
+        request: dict,
+        _device: Device = Depends(current_device),
+        session: Session = Depends(session_dependency),
+    ) -> JSONResponse:
+        from . import pdf_locate
+
+        def refused(status: int, code: str, detail: str, **extra) -> JSONResponse:
+            return JSONResponse(status_code=status,
+                                content={"code": code, "error_code": code, "detail": detail, **extra})
+
+        if len(json.dumps(request)) > 16 * 1024:
+            raise HTTPException(status_code=413, detail="Locate request is too large")
+        try:
+            wanted = pdf_locate.parse_request(request)
+        except pdf_locate.LocateError as error:
+            return refused(error.status, error.code, error.detail, **error.extra)
+        publication = named_publication(session, wanted.filename, wanted.document_id)
+        if publication is None:
+            return refused(404, "not_found",
+                           f"The Library has no PDF {wanted.filename or wanted.document_id!r} "
+                           "(name it by its Library filename or document id)")
+        digest = publication.object_sha256.casefold()
+        record = session.get(ObjectRecord, digest)
+        path = object_store.path(digest)
+        if record is None or not path.is_file():
+            return refused(404, "not_found",
+                           f"The server no longer stores the PDF of {publication.filename}")
+        with path.open("rb") as stream:
+            if b"%PDF-" not in stream.read(1024):
+                return refused(422, "not_a_pdf", f"{publication.filename} is not a PDF")
+        named = {"filename": publication.filename, "document_id": publication.document_id,
+                 "pdf_sha256": digest}
+        # The answer needs nothing more from the database, and the search may read the PDF for a while.
+        session.close()
+        try:
+            answer = pdf_locate.locate(path, digest, active_settings.state_root / "pdf-text", wanted,
+                                       where=named["filename"])
+        except pdf_locate.LocateError as error:
+            return refused(error.status, error.code, error.detail, **error.extra)
+        except Exception as error:  # noqa: BLE001 - an unreadable PDF is the client's answer, not a 500.
+            return refused(422, "pdf_unreadable", f"The PDF cannot be read: {type(error).__name__}: {error}")
+        return JSONResponse({**answer, **named}, headers={"Cache-Control": "no-cache"})
+
     def publication_entry(
         row: Publication,
         latest_build: dict | None = None,
@@ -1758,6 +2211,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if _document_feedback_document_id(row.payload) in target_document_ids
         ] if target_document_ids else []
 
+        # Reading overlays too (protocol/reading-overlays.md 1), whichever PDF version they were placed on.
+        reading_overlay_rows = [
+            row for row in session.scalars(
+                select(Entity)
+                .where(
+                    Entity.deleted.is_(False),
+                    Entity.entity_type == "reading_overlay",
+                    Entity.collection == "reading-overlays",
+                )
+                .order_by(Entity.entity_id)
+            )
+            if overlay_document_id(row.payload) in target_document_ids
+        ] if target_document_ids else []
+
         def belongs(row: Entity) -> bool:
             payload = row.payload if isinstance(row.payload, dict) else {}
             if row.entity_type in {"annotation", "comment"}:
@@ -1809,7 +2276,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 deleted=False,
                 payload=row.payload,
             )
-            for row in override_rows + document_feedback_rows
+            for row in override_rows + document_feedback_rows + reading_overlay_rows
         ]
 
     def document_sync_snapshot_payload(
@@ -2410,7 +2877,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/library/projects")
     def edit_library_project(request: dict, _device: Device = Depends(current_device), session: Session = Depends(session_dependency)) -> dict:
-        from .library_projects import mutate
+        from .library_projects import ImportedPdfInvalid, mutate
         from .source_folder_names import SourceFolderExists
         if active_settings.docs_root is None:
             raise HTTPException(status_code=503, detail="Library projects are not configured")
@@ -2431,9 +2898,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             session.rollback()
             return JSONResponse(status_code=409, content={"detail": str(error),
                                                           "error_code": SourceFolderExists.error_code})
+        except ProjectLinkRefused as error:
+            session.rollback()
+            return project_link_refusal(error)
+        except ImportedPdfInvalid as error:
+            # A broken PDF never becomes readable by trying again (422, not a conflict).
+            session.rollback()
+            return JSONResponse(status_code=422, content={"detail": str(error), "error_code": error.error_code})
         except (ValueError, KeyError, TypeError) as error:
             session.rollback()
             raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @app.get("/v1/project-links")
+    def get_project_links(_device: Device = Depends(current_device),
+                          session: Session = Depends(session_dependency)) -> dict:
+        """This Library's shared-Project links (protocol/project-links.md 9.3)."""
+        from .project_links import listing
+        return listing(session)
 
     @app.get("/v1/html-pages")
     def get_html_pages(
@@ -2491,6 +2972,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _device: Device = Depends(current_device),
         session: Session = Depends(session_dependency),
     ) -> LibraryImportResult:
+        from .library_projects import ImportedPdfInvalid, pdf_page_count
         if active_settings.docs_root is None:
             raise HTTPException(status_code=503, detail="Library imports are not configured")
         record = session.get(ObjectRecord, request.object_sha256)
@@ -2502,6 +2984,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with payload.open("rb") as handle:
             if handle.read(5) != b"%PDF-":
                 raise HTTPException(status_code=422, detail="Uploaded object is not a PDF")
+        # A cut-off download starts like a PDF too: open it now, so it is refused here, before it
+        # becomes a Library PDF that adding it to a Project would refuse later (29 Nov 2026).
+        try:
+            pdf_page_count(payload)
+        except ImportedPdfInvalid as error:
+            return JSONResponse(status_code=422, content={"detail": str(error), "error_code": error.error_code})
         destinations = (
             active_settings.docs_root / "current_pdfs" / request.filename,
         )
@@ -2608,6 +3096,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except UrlImportError as error:
             session.rollback()
             return JSONResponse(status_code=error.status, content={
+                "accepted": False, "detail": str(error), "error_code": error.error_code})
+        except ProjectLinkRefused as error:
+            # A change a shared Project's replica refuses (protocol/project-links.md 3).
+            session.rollback()
+            return JSONResponse(status_code=409, content={
                 "accepted": False, "detail": str(error), "error_code": error.error_code})
         except (ValueError, KeyError, TypeError) as error:
             # The Project change was refused (library_projects.mutate); nothing was imported.
@@ -2914,6 +3407,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 source_request,
                 settings=active_settings,
             )
+        except ProjectLinkRefused as error:
+            session.rollback()
+            return project_link_refusal(error)
         except (IntegrityError, SourceApplyError) as error:
             session.rollback()
             if (rejection := device_sequence_rejection(session, device.id, error)) is not None:
@@ -2938,6 +3434,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request,
                 settings=active_settings,
             )
+        except ProjectLinkRefused as error:
+            session.rollback()
+            return project_link_refusal(error)
         except (IntegrityError, SourceApplyError) as error:
             session.rollback()
             if current_trace_is_explicit():
@@ -3182,7 +3681,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(session_dependency),
     ) -> BuildInputSnapshotRecord:
         try:
-            return register_build_input_snapshot(session, object_store, device.id, request)
+            return register_device_build_inputs(session, object_store, device.id, request)
         except BuildInputError as error:
             session.rollback()
             if current_trace_is_explicit():
@@ -3403,6 +3902,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request,
                 settings=active_settings,
             )
+        except ProjectLinkRefused as error:
+            session.rollback()
+            return project_link_refusal(error)
         except (IntegrityError, SourceApplyError) as error:
             session.rollback()
             if (rejection := device_sequence_rejection(session, device.id, error)) is not None:
@@ -4078,8 +4580,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # when another process commits a note or a reply.
     trace_event_broker.forward(AGENT_NOTES_CHANNEL, agent_notes.broker.notify)
     held_requests.on_stop(agent_notes.stop)
+    # /v1/reading-overlays: agents' reading guides over Library PDFs (protocol/reading-overlays.md), placed
+    # with pdf-locate's text cache.
+    register_reading_overlay_routes(app, database, object_store, active_settings.state_root / "pdf-text",
+                                    current_device)
+    # /v1/review-drafts: the before step of a card being answered, live on every device
+    # (protocol/review-drafts.md). The listener connection wakes its long polls for other processes' writes.
+    review_drafts = register_review_draft_routes(
+        app, database, current_device, listening=lambda: trace_event_broker.listening,
+    )
+    trace_event_broker.forward(REVIEW_DRAFTS_CHANNEL, review_drafts.broker.notify)
+    held_requests.on_stop(review_drafts.stop)
     # /v1/push: each new note pings the other devices' phones (protocol/push.md).
     register_push_routes(app, push, current_device)
     agent_notes.note_created_hooks.append(push.note_created)
+    # Server agent sessions (protocol/server-agents.md): a page with origin.where "server" starts one, which
+    # runs in this process on the person's own API key, with Thoughts tools on this Library only. Settings:
+    # /v1/agent-settings.
+    server_agents = ServerAgents(active_settings, database, agent_notes, app)
+    app.state.server_agents = server_agents
+    agent_notes.note_stored_hooks.append(server_agents.note_stored)
+    agent_notes.reply_stored_hooks.append(server_agents.reply_stored)
+    register_server_agent_routes(app, server_agents, current_device)
 
     return app

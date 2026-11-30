@@ -420,6 +420,44 @@ def test_inbox_long_poll_wakes_when_a_note_arrives(client, auth_headers):
     assert [value["note_id"] for value in result["response"].json()["notes"]] == [newer["note_id"]]
 
 
+def test_changes_wait_for_any_note_or_reply_and_record_nothing(client, auth_headers):
+    first = client.get("/v1/agent-notes/changes", headers=auth_headers)
+    assert first.status_code == 200 and first.json()["changed"] is False
+    cursor = first.json()["cursor"]
+    # A note from the caller's own device wakes it too (the Mac's own agents).
+    thread, result = run_in_thread(
+        lambda: client.get("/v1/agent-notes/changes", params={"after": cursor, "wait": 5}, headers=auth_headers)
+    )
+    time.sleep(0.4)
+    note = send_note(client, auth_headers)
+    thread.join(timeout=10)
+    assert result["elapsed"] < 3
+    answer = result["response"].json()
+    assert answer["changed"] is True and answer["cursor"] != cursor
+    assert answer["cursor"].split(".")[0] == str(note["sequence"])
+    # It records no listener: another device asking it does not make a note live, and nothing is delivered.
+    client.get("/v1/agent-notes/changes", params={"after": answer["cursor"], "wait": 0}, headers=PHONE)
+    created = client.post("/v1/agent-notes", json=note_body(), headers=auth_headers)
+    assert created.status_code == 201 and created.json()["delivery"] == {"live": False, "listeners": []}
+    listed = client.get("/v1/agent-notes", headers=auth_headers).json()["notes"]
+    assert all(value["delivered_at"] is None for value in listed)
+    # A reply wakes it.
+    cursor = client.get("/v1/agent-notes/changes", headers=auth_headers).json()["cursor"]
+    thread, result = run_in_thread(
+        lambda: client.get("/v1/agent-notes/changes", params={"after": cursor, "wait": 5}, headers=auth_headers)
+    )
+    time.sleep(0.4)
+    assert post_reply(client, note["note_id"], reply_body()).status_code == 201
+    thread.join(timeout=10)
+    assert result["elapsed"] < 3 and result["response"].json()["changed"] is True
+    # Nothing new: the same cursor after the wait.
+    cursor = result["response"].json()["cursor"]
+    started = time.monotonic()
+    quiet = client.get("/v1/agent-notes/changes", params={"after": cursor, "wait": 1}, headers=auth_headers).json()
+    assert quiet == {"cursor": cursor, "changed": False}
+    assert 0.9 <= time.monotonic() - started < 3
+
+
 def test_inbox_long_poll_returns_empty_after_the_wait(client, auth_headers):
     send_note(client, PHONE)  # the caller's own note never wakes it
     cursor = inbox(client)["cursor"]
@@ -1041,6 +1079,14 @@ def test_notes_without_links_keep_their_identity(client, auth_headers):
         [{"rect": [0.1, 0.1, 0.2, 0.1], "href": "file:///etc/passwd"}],
         [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}"}],
         [{"rect": [0.1, 0.1, 0.2, 0.1], "href": "thoughts-pdf-link:../secret.pdf?page=1"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&rect=1,2,3"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&rect=5,2,3,4"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&rect=1,4,3,2"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&rect=1%2C2%2C3%2C4"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&rect=1,2,3,4&x=1"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&x=1e3"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&quote=Method"}],
+        [{"rect": [0.1, 0.1, 0.2, 0.1], "href": f"thoughts-pdf-link:{PRIMER}?page=1&x=1&y=" + "1" * 2048}],
         [{"rect": [0.1, 0.1, 0.2, 0.1], "href": "https://"}],
         [{"rect": [0.1, 0.1, 0.2, 0.1], "href": "https://example.org/" + "a" * 2048}],
         [{"rect": [0.1, 0.1, 0.2, 0.1], "href": "https://example.org", "label": 3}],
@@ -1049,6 +1095,53 @@ def test_notes_without_links_keep_their_identity(client, auth_headers):
 )
 def test_links_are_checked(client, auth_headers, links):
     assert_error(client.post("/v1/agent-notes", json=note_body(links=links), headers=auth_headers), 400, "invalid_agent_note")
+
+
+def test_links_may_name_a_place_in_a_pdf(client, auth_headers):
+    # x, y and the passage's rect in PDF points ("Links to a place in a PDF").
+    hrefs = [
+        f"thoughts-pdf-link:{PRIMER}?page=0&x=736&y=9851.65&rect=736,9838.65,1266.59,9851.65",
+        f"thoughts-pdf-link:{PRIMER}?page=2&x=-1.5&y=0.25",
+        f"thoughts-pdf-link:{PRIMER}?page=2&rect=10,20,10,30",
+        f"thoughts-pdf-link:{PRIMER}?page=1&y=700",
+    ]
+    links = [{"rect": [0, 0.1 * index, 0.5, 0.1], "href": href} for index, href in enumerate(hrefs)]
+    note = send_note(client, auth_headers, links=links)
+    assert [link["href"] for link in note["links"]] == hrefs
+
+
+DOCUMENT = "c1e62ecc-2dfb-4259-97cc-e319b1186848"
+OVERLAY = "5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10"
+
+
+def test_links_may_open_a_reading_overlay(client, auth_headers):
+    # A reading overlay's open_url, exactly as POST /v1/reading-overlays answers it.
+    assert "agent_note_overlay_links_v1" in client.get("/v1/health").json()["capabilities"]
+    href = f"thoughts://open/document?document_id={DOCUMENT}&overlay={OVERLAY}"
+    note = send_note(client, auth_headers, links=[{"rect": [0, 0, 0.5, 0.1], "href": href, "label": "reading guide"}])
+    assert note["links"] == [{"rect": [0.0, 0.0, 0.5, 0.1], "href": href, "label": "reading guide"}]
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        f"thoughts://open/document?overlay={OVERLAY}&document_id={DOCUMENT}",
+        f"thoughts://open/document?document_id={DOCUMENT.upper()}&overlay={OVERLAY}",
+        f"thoughts://open/document?document_id={DOCUMENT}",
+        f"thoughts://open/document?document_id={DOCUMENT}&overlay=m1",
+        f"thoughts://open/document?document_id={DOCUMENT}&overlay={OVERLAY}&page=2",
+        f"thoughts://open/document/{DOCUMENT}?overlay={OVERLAY}",
+        f"thoughts://open/agent-notes?document_id={DOCUMENT}&overlay={OVERLAY}",
+        f"thoughts://connect?server=https://example.org",
+        "thoughts:",
+    ],
+)
+def test_other_thoughts_links_are_refused(client, auth_headers, href):
+    response = client.post("/v1/agent-notes", json=note_body(links=[{"rect": [0, 0, 0.5, 0.1], "href": href}]),
+                           headers=auth_headers)
+    assert_error(response, 400, "invalid_agent_note")
+    if href.startswith("thoughts://"):
+        assert "open_url" in response.json()["detail"]
 
 
 def test_long_link_labels_are_shortened(client, auth_headers):
@@ -1076,3 +1169,80 @@ def test_migration_0029_adds_and_drops_the_links_column(tmp_path, monkeypatch):
             assert connection.scalar(sa.text("select version_num from alembic_version")) == "0029_agent_note_links"
     finally:
         engine.dispose()
+
+
+# --- mark notes (reading_overlay_mark_notes_v1) ----------------------------------------------------
+
+def test_mark_notes_are_in_no_inbox_and_no_list_but_open_by_id(client, auth_headers):
+    baseline = client.get("/v1/agent-notes/inbox", headers=PHONE).json()["cursor"]
+    mark = send_note(client, auth_headers, title="Guide · Read carefully: “Our conjectured mechanism…”",
+                     origin={"kind": "overlay_mark", "conversation_id": "0869460d-c4de-4980-b729-7985ade420a4",
+                             "reading_overlay": {"request_id": "5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10", "mark_index": 9}})
+    plain = send_note(client, auth_headers, title="A plain note")
+    inbox = client.get("/v1/agent-notes/inbox", params={"after": baseline}, headers=PHONE).json()
+    assert [note["note_id"] for note in inbox["notes"]] == [plain["note_id"]]
+    first = client.get("/v1/agent-notes/inbox", headers=PHONE).json()  # a new phone's first inbox read
+    assert mark["note_id"] not in [note["note_id"] for note in first["notes"]]
+    listed = client.get("/v1/agent-notes", headers=auth_headers).json()["notes"]
+    assert mark["note_id"] not in [note["note_id"] for note in listed] and plain["note_id"] in [n["note_id"] for n in listed]
+    opened = client.get(f"/v1/agent-notes/{mark['note_id']}", headers=PHONE)
+    assert opened.status_code == 200 and opened.json()["origin"]["kind"] == "overlay_mark"
+    assert client.get(f"/v1/agent-notes/{mark['note_id']}/image", headers=PHONE).status_code == 200
+    # Replies work as for any note.
+    assert post_reply(client, mark["note_id"], reply_body()).status_code == 201
+
+
+def test_copy_for_agent_text_may_be_long(client, auth_headers):
+    assert "agent_note_copy_for_agent_v1" in client.get("/v1/health").json()["capabilities"]
+    long_text = "Thoughts document: \"main\"\n" + "Feedback: x\n" * 4000  # about 48000 characters
+    origin = {"kind": "phone_page", "page": 3, "copy_for_agent": True,
+              "conversation_id": "3c5e8e42-fafb-51a9-bda3-bd3c898b8e2f"}
+    note = send_note(client, PHONE, message=long_text, origin=origin)
+    assert client.get(f"/v1/agent-notes/{note['note_id']}", headers=auth_headers).json()["message"] == long_text.strip()  # trimmed, as every message
+    # Any other note keeps its 4000 characters, and so does a page without copy_for_agent.
+    too_long = client.post("/v1/agent-notes", json=note_body(message="x" * 4001), headers=auth_headers)
+    assert too_long.status_code == 400
+    page = client.post("/v1/agent-notes", json=note_body(message="x" * 4001, origin={"kind": "phone_page"}), headers=PHONE)
+    assert page.status_code == 400
+    assert client.post("/v1/agent-notes", json=note_body(message="x" * 60001, origin=origin), headers=PHONE).status_code == 400
+
+
+def test_a_page_of_words_alone_and_its_replies(client, auth_headers):
+    """The desktop's New Note sends words without a picture when no document is open; the replies to such
+    a page are words (or a photo) alone. Every other note still needs its image (29 Nov 2026)."""
+    assert "agent_note_text_pages_v1" in client.get("/v1/health").json()["capabilities"]
+    origin = {"kind": "phone_page", "conversation_id": "3c5e8e42-fafb-51a9-bda3-bd3c898b8e2f"}
+    body = {"note_id": str(uuid.uuid4()), "title": "A question", "message": "Why does the reward drop?", "origin": origin}
+    created = client.post("/v1/agent-notes", json=body, headers=PHONE)
+    assert created.status_code == 201, created.text
+    note = created.json()["note"]
+    assert note["image_url"] is None and note["image_sha256"] is None and note["media_type"] is None
+    assert note["message"] == "Why does the reward drop?"
+    # A retry is the same note; the image route has nothing.
+    assert client.post("/v1/agent-notes", json=body, headers=PHONE).status_code == 200
+    assert_error(client.get(f"/v1/agent-notes/{note['note_id']}/image", headers=auth_headers), 404, "agent_note_not_found")
+    # Words are required without a picture, and links (rectangles of the image) make no sense.
+    assert_error(client.post("/v1/agent-notes", json={**body, "note_id": str(uuid.uuid4()), "message": " "}, headers=PHONE),
+                 400, "invalid_agent_note")
+    links = [{"rect": [0, 0, 0.5, 0.5], "href": "https://example.org"}]
+    assert_error(client.post("/v1/agent-notes", json={**body, "note_id": str(uuid.uuid4()), "links": links}, headers=PHONE),
+                 400, "invalid_agent_note")
+    # An agent's note still needs its picture.
+    agent = {"note_id": str(uuid.uuid4()), "title": "Answer", "message": "Words only"}
+    assert_error(client.post("/v1/agent-notes", json=agent, headers=auth_headers), 400, "invalid_agent_note")
+
+    reply = post_reply(client, note["note_id"], {"reply_id": str(uuid.uuid4()), "message": "And on the test split?"})
+    assert reply.status_code == 201, reply.text
+    stored = client.get(f"/v1/agent-notes/{note['note_id']}", headers=auth_headers).json()["replies"][0]
+    assert stored["image_url"] is None and stored["message"] == "And on the test split?" and stored["stroke_count"] == 0
+    assert_error(client.get(f"/v1/agent-notes/replies/{stored['reply_id']}/image", headers=auth_headers), 404,
+                 "agent_note_not_found")
+    # Nothing to draw on, and nothing to say is not a reply.
+    assert_error(post_reply(client, note["note_id"], {"reply_id": str(uuid.uuid4()), "message": "x", "strokes": strokes_document()}),
+                 400, "invalid_agent_note")
+    assert_error(post_reply(client, note["note_id"], {"reply_id": str(uuid.uuid4())}), 400, "invalid_agent_note")
+    # A reply to a note with a picture still carries the drawn image.
+    pictured = send_note(client, auth_headers)
+    assert_error(post_reply(client, pictured["note_id"], {"reply_id": str(uuid.uuid4()), "message": "x"}), 400,
+                 "invalid_agent_note")
+    assert post_reply(client, pictured["note_id"], reply_body()).status_code == 201

@@ -29,6 +29,29 @@ for entry in json.load(open(sys.argv[1]))["libraries"]:
 ' "$THOUGHTS_LIBRARIES_FILE")
 fi
 
+# The Libraries of invited people (account_libraries.py): one database for all of them, a schema
+# each, dumped once; their files are listed in the server's own registry.
+if [[ -n ${THOUGHTS_ACCOUNTS_DATABASE_URL:-} ]]; then
+  accounts_database=$(/srv/thoughts/venv/bin/python -c '
+import sys
+from sqlalchemy.engine import make_url
+print(make_url(sys.argv[1]).database)
+' "$THOUGHTS_ACCOUNTS_DATABASE_URL")
+  dump=${BACKUP_ROOT}/thoughts-accounts-${STAMP}.dump
+  pg_dump --format=custom --file="$dump" "$accounts_database"
+  sha256sum "$dump" >"${dump}.sha256"
+fi
+if [[ -n ${THOUGHTS_ACCOUNT_LIBRARIES_FILE:-} && -f ${THOUGHTS_ACCOUNT_LIBRARIES_FILE} ]]; then
+  while read -r root; do
+    [[ -n ${root} ]] && library_roots+=("${root}/objects" "${root}/worktree")
+  done < <(/srv/thoughts/venv/bin/python -c '
+import json, sys
+for entry in json.load(open(sys.argv[1]))["libraries"]:
+    if entry.get("enabled", True):
+        print(entry["root"])
+' "$THOUGHTS_ACCOUNT_LIBRARIES_FILE")
+fi
+
 find "$BACKUP_ROOT" -maxdepth 1 -type f -name 'thoughts-*.dump' -mtime +14 -delete
 find "$BACKUP_ROOT" -maxdepth 1 -type f -name 'thoughts-*.dump.sha256' -mtime +14 -delete
 

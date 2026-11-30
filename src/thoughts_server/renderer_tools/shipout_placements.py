@@ -572,5 +572,6 @@ def compiler_segment_locations(reader, document, raw, report, review_key, litera
             for fragment in fragments:
                 result.append({**fragment, "marker_ids": [start.marker_id, end.marker_id],
                                "occurrence": occurrence, "segment": segment["segment"],
-                               "copy": start.copy})
+                               "copy": start.copy,
+                               **({"changed": segment["changed"]} if "changed" in segment else {})})
     return result

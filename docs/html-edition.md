@@ -126,7 +126,7 @@ so they never run as pages of the API origin; the apps load them from their own 
 
 | kind | from | parameters |
 |---|---|---|
-| `pdf` | `\PdfLink{key}{anchor}`, Markdown `paper.pdf#anchor` | `folder` (the linking folder), `key`, `anchor` (`document-start` or a `doc-anchor:` name), `filename` (`<key>.pdf`) |
+| `pdf` | `\PdfLink{key}{anchor}`, Markdown `paper.pdf#anchor` | `folder` (the linking folder), `key`, `anchor` (`document-start`, a `doc-anchor:` name, `page.N` or a named destination of the PDF: `protocol/pdf-links.md`), `filename` (`<key>.pdf`) |
 | `cross-pdf` | `\CrossPdfLink{docs-x/key}{anchor}` | `folder` (`docs-x`), `key`, `anchor`, `filename` |
 | `source` | `\SourceLink{path}{label}`, Markdown `other.md#source-label:l` | `path` (docs-root-relative target source), `label` (`document-start`, `source-label:<l>` or a TeX label), `destination` (the PDF named destination, when known), `filename` (the target's PDF, when the build knew it) |
 | `cross-source` | `\CrossSourceLink`, Markdown `../../docs-x/…` | as `source` |

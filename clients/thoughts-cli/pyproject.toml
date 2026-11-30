@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "thoughts-cli"
-version = "1.12.0"
+version = "1.17.0"
 description = "Headless Thoughts sync client that creates, revises and withdraws agent proposals and creates new notes"
 requires-python = ">=3.11"
 dependencies = []
@@ -22,7 +22,7 @@ line-length = 130
 target-version = "py311"
 # Copied unchanged from the server (tests/test_authoring.py checks they stay identical).
 extend-exclude = ["thoughts_cli/proposal_syntax.py", "thoughts_cli/markdown_proposals.py",
-                  "thoughts_cli/review_card_selection.py"]
+                  "thoughts_cli/review_card_selection.py", "thoughts_cli/html_live_pages.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

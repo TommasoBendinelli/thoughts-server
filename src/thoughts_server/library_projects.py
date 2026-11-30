@@ -88,6 +88,69 @@ def unselected_document_filenames(session, store) -> set[str]:
     return filenames
 
 
+def undeclared_document_filenames(session, store) -> set[str]:
+    """PDFs of source documents that no Project declares any more.
+
+    A document removed from its Project by a path that did not retire its PDF
+    kept its publication (27 Nov 2026: a shared Project's link brought the
+    other Library's removal of a Markdown note). Every full build listed that
+    PDF, the renderer found no Project document for it ("target has no unique
+    selected source document") and the whole build failed. Such a PDF is
+    neither stale nor a build target; it stays stored, as a retired one does.
+
+    Only a publication of a source document counts: one of a source folder a
+    Project still has, with a document identity that has a source path (the
+    others are retired_filenames'), whose document id no Project declares and
+    whose filename is no declared document's output. With no readable Project
+    configurations nothing counts.
+    """
+    if store is None:
+        return set()
+    from . import project_configuration as pc
+    from .models import DocumentIdentity
+    from .project_documents import document_output
+    from .source_owner import split as split_owner
+    try:
+        configurations = pc.canonical_projects(session, store)
+    except (ValueError, OSError) as error:
+        logging.getLogger(__name__).warning("Cannot read Project configurations for undeclared documents: %s", error)
+        return set()
+    if not configurations:
+        return set()
+    declared_ids, declared_outputs, owners = set(), set(), set()
+    for configuration in configurations:
+        owners.update(folder["path"] for folder in configuration.get("source_folders", []))
+        rendering = configuration.get("rendering", {})
+        for declaration in configuration["documents"]:
+            declared_ids.add(declaration["document_id"])
+            output = (rendering.get(declaration["document_id"]) or {}).get("output")
+            if output:
+                declared_outputs.add(output)
+            if declaration.get("format") not in {"latex", "markdown"}:
+                continue
+            try:
+                owner, relative = split_owner(pc.resolve(configuration, declaration))
+                declared_outputs.add(document_output(owner, {
+                    "source": relative, "format": declaration["format"], **({"output": output} if output else {})}))
+            except (KeyError, StopIteration, TypeError, ValueError):
+                continue
+    identities = {identity.document_id: identity for identity in session.scalars(select(DocumentIdentity))}
+    undeclared = set()
+    for publication in session.scalars(select(Publication)):
+        identity = identities.get(publication.document_id)
+        if not publication.project or identity is None or not identity.source_path:
+            continue
+        # Only a folder a Project still has: a removed folder's PDFs are another rule's.
+        if publication.project not in owners:
+            continue
+        if (publication.metadata_json or {}).get("kind") == "unlinked":
+            continue
+        if publication.document_id in declared_ids or publication.filename in declared_outputs:
+            continue
+        undeclared.add(publication.filename)
+    return undeclared
+
+
 def _record(session, kind, key):
     return session.get(Entity, (kind, "library", key))
 
@@ -195,7 +258,7 @@ def _html_source_paths(root, base):
             for name in filenames:
                 path = parent / name
                 relative = path.relative_to(root).as_posix()
-                if (is_html_source_path(relative, base.name) and not path.is_symlink() and path.is_file()
+                if (is_html_source_path(relative, base.relative_to(root).as_posix()) and not path.is_symlink() and path.is_file()
                         and not ignored.excludes(path.relative_to(base).as_posix())):
                     paths.append(relative)
     return paths
@@ -487,10 +550,7 @@ def _removed_identities(session, configuration, data) -> dict:
             continue
         filenames = {document_output(owner, {"source": relative, "format": kind})}
         if kind == "markdown":
-            # The desktop names Markdown PDFs by their path below markdown/source.
-            name = (relative.removeprefix("markdown/source/") if relative.startswith("markdown/source/")
-                    else "folder:" + relative)
-            filenames.add("document_" + hashlib.sha256(name.encode()).hexdigest()[:20] + ".pdf")
+            filenames.add(desktop_markdown_output(relative))
         for identity in session.scalars(select(DocumentIdentity).where(DocumentIdentity.filename.in_(sorted(filenames)))):
             if identity.document_id not in declared and not identity.source_path:
                 result[alias] = identity.document_id
@@ -498,20 +558,36 @@ def _removed_identities(session, configuration, data) -> dict:
     return result
 
 
-def _pdf_page_count(store, sha256, size_bytes):
-    """Count pages of a stored PDF; a corrupt or unreadable PDF is a rejected input."""
+class ImportedPdfInvalid(ValueError):
+    """A PDF that cannot be read (cut off, damaged) or has no pages: refused for good, never a conflict.
+
+    Sent as 422 with error_code ``imported_pdf_invalid``. Before 29 Nov 2026 it was a 409, which
+    reads as "changed elsewhere, try again": a client retried the same broken PDF at every Sync and
+    every change queued after it waited behind it.
+    """
+
+    error_code = "imported_pdf_invalid"
+
+
+def pdf_page_count(path) -> int:
+    """Pages of the PDF at ``path``; ImportedPdfInvalid when it cannot be read or has none."""
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
+    try:
+        with PdfReader(path) as pdf:
+            count = len(pdf.pages)
+    except (PyPdfError, OSError, RecursionError, ValueError) as error:
+        raise ImportedPdfInvalid("Imported PDF is invalid: " + (str(error) or type(error).__name__)) from error
+    if count < 1:
+        raise ImportedPdfInvalid("Imported PDF has no pages")
+    return count
+
+
+def _pdf_page_count(store, sha256, size_bytes):
+    """Count pages of a stored PDF; a corrupt or unreadable PDF is a rejected input."""
     if not store.matches(sha256, size_bytes):
         raise ValueError("Imported PDF failed verification")
-    try:
-        with PdfReader(store.path(sha256)) as pdf:
-            count = len(pdf.pages)
-    except (PyPdfError, OSError, RecursionError) as error:
-        raise ValueError("Imported PDF is invalid: " + str(error)) from error
-    if count < 1:
-        raise ValueError("Imported PDF has no pages")
-    return count
+    return pdf_page_count(store.path(sha256))
 
 
 def publish_project_reading(session, store, root: Path, record, *, project=None):
@@ -721,15 +797,20 @@ def verify_project_attachments(session, store, root, record):
     return 0
 
 
+def ensure_system_device(session):
+    """The internal device Library-project changes write sources with."""
+    if session.get(Device, SYSTEM_DEVICE) is None:
+        session.add(Device(id=SYSTEM_DEVICE, name="Library project changes", enabled=False,
+                           token_hash=hashlib.sha256(uuid.uuid4().bytes).hexdigest()))
+        session.flush()
+
+
 def _save_source(session, store, root, operation_id, path, content, *, materialize=True):
     """Publish composition metadata through the normal source revision log."""
     from .operations import latest_device_sequence
     from .schemas import SourceApplyRequest
     from .sources import _apply_source, _materialize_canonical_path
-    if session.get(Device, SYSTEM_DEVICE) is None:
-        session.add(Device(id=SYSTEM_DEVICE, name="Library project changes", enabled=False,
-                           token_hash=hashlib.sha256(uuid.uuid4().bytes).hexdigest()))
-        session.flush()
+    ensure_system_device(session)
     original_path = path
     from . import project_manifest
     if session.info.get("legacy_project_manifest_migration"):
@@ -824,8 +905,10 @@ def mutate(session, store, root: Path, request: dict, *, settings=None, trace_ow
     from .project_configuration import current_manifest_path, read, save
     if request.get("action") == "plan_move_source_document":
         # Read-only: what moving a source document would change, for review.
+        from .project_links import member_project_action
         from .source_document_moves import plan
         try:
+            member_project_action(session, request)
             return {"plan": plan(session, store, root, request)}
         finally:
             session.rollback()
@@ -945,6 +1028,62 @@ def _include_default_folder_source(session, store, root, operation_id, key, requ
         "filename": output, "sha256": "", "size_bytes": -1, "start_page": 0})
 
 
+def desktop_markdown_output(relative: str) -> str:
+    """The Library PDF of a connected folder's Markdown document, named as the desktop names it.
+
+    DocumentBuildSelection::candidates: by its path below markdown/source, else "folder:" + its path."""
+    name = (relative.removeprefix("markdown/source/") if relative.startswith("markdown/source/")
+            else "folder:" + relative)
+    return "document_" + hashlib.sha256(name.encode()).hexdigest()[:20] + ".pdf"
+
+
+def _include_connected_source(session, store, root, operation_id, current, request, data):
+    """Declare a LaTeX or Markdown file of one of the Project's connected folders.
+
+    What the desktop's Manage documents offers (DocumentBuildSelection::candidates): a regular
+    file of the folder that its .ThoughtIgnore keeps, either a .tex with a document class and
+    a document body, built from its own directory, or a .md/.markdown file, whose PDF is named
+    as the desktop names it (desktop_markdown_output)."""
+    from . import project_manifest
+    from .models import new_document_id
+    from .thought_ignore import ThoughtIgnore
+    source_path = request.get("source_file", "")
+    if not isinstance(source_path, str) or not source_path:
+        raise ValueError("Choose a source document in this project")
+    path = (root / source_path).resolve()
+    project = next((folder["path"] for folder in connected_source_folders(current)
+                    if path.is_relative_to((root / folder["path"]).resolve())), None)
+    suffix = path.suffix.lower()
+    if (not project or suffix not in {".tex", ".md", ".markdown"} or not path.is_file()
+            or (root / source_path).is_symlink()):
+        raise ValueError("Choose a source document in this project")
+    relative = path.relative_to((root / project).resolve()).as_posix()
+    if ThoughtIgnore(root / project).excludes(relative):
+        raise ValueError("This document is excluded by the folder's .ThoughtIgnore")
+    kind = "latex" if suffix == ".tex" else "markdown"
+    if kind == "latex":
+        text = path.read_text()
+        if not (re.search(r"(?m)^\s*\\documentclass\b", text) and re.search(r"\\begin\s*\{document\}", text)):
+            raise ValueError("Choose a complete LaTeX document with a document class")
+    document_path = project + "/" + relative
+    manifest = project_manifest.load_canonical(session, store, root, project)
+    if not any(d["id"] == document_path for d in manifest["documents"]):
+        document = {"id": document_path, "document_id": request.get("new_document_id") or new_document_id(),
+                    "source": relative, "format": kind, "included": True}
+        if kind == "markdown":
+            document["output"] = desktop_markdown_output(relative)
+        elif PurePosixPath(relative).parent.as_posix() not in {".", "tex/source"}:
+            # The entry point is the document itself, built from its own directory.
+            document["working_directory"] = PurePosixPath(relative).parent.as_posix()
+        manifest["documents"].append(document)
+    _save_source(session, store, root, operation_id, project + "/" + project_manifest.MANIFEST,
+                 (json.dumps(project_manifest.for_storage(manifest), indent=2) + "\n").encode())
+    data.setdefault("included_sources", []).append({"id": document_path, "name": path.stem.replace("_", " "),
+        "source_file": source_path,
+        "filename": current["target"] if kind == "latex" else desktop_markdown_output(relative),
+        "sha256": "", "size_bytes": -1, "start_page": 0})
+
+
 def _mutate(session, store, root: Path, request: dict, *, settings=None, trace_owner_device_id=None):
     """Caller holds the worktree lock. Receipt and project change commit together."""
     operation_id = str(uuid.UUID(request.get("operation_id", "")))
@@ -966,6 +1105,10 @@ def _mutate(session, store, root: Path, request: dict, *, settings=None, trace_o
             from .document_moves import finish_move
             finish_move(session, store, root, receipt)
         return catalogue(session, root, store)
+    # A shared Project's replica: removing it leaves the share; moving its documents or folders to
+    # another Project is refused; every other change is the member's (protocol/project-links.md 3).
+    from .project_links import member_project_action
+    member_project_action(session, request)
     from .document_moves import finish_pending_moves
     finish_pending_moves(session, store, root)
     key = request.get("project_id", "")
@@ -1032,30 +1175,7 @@ def _mutate(session, store, root: Path, request: dict, *, settings=None, trace_o
             request["source_file"].startswith(folder + "/") for folder in _default_folders(session, store, key)):
         _include_default_folder_source(session, store, root, operation_id, key, request, data)
     elif action == "include_source":
-        source_path = request.get("source_file", "")
-        path = (root / source_path).resolve()
-        project = next((folder["path"] for folder in connected_source_folders(current)
-                        if path.is_relative_to((root / folder["path"]).resolve())), None)
-        if not project or path.suffix != ".tex" or not path.is_file():
-            raise ValueError("Choose a source document in this project")
-        text = path.read_text()
-        if not (re.search(r"(?m)^\s*\\documentclass\b", text) and re.search(r"\\begin\s*\{document\}", text)):
-            raise ValueError("Choose a complete LaTeX document with a document class")
-        relative = path.relative_to(root / project).as_posix()
-        # The entry point is the document itself, built from its own directory.
-        document_path = project + "/" + relative
-        from . import project_manifest
-        manifest = project_manifest.load_canonical(session, store, root, project)
-        if not any(d["id"] == document_path for d in manifest["documents"]):
-            document = {"id": document_path, "document_id": request.get("new_document_id"), "source": relative,
-                        "format": "latex", "included": True}
-            if PurePosixPath(relative).parent.as_posix() not in {".", "tex/source"}:
-                document["working_directory"] = PurePosixPath(relative).parent.as_posix()
-            manifest["documents"].append(document)
-        _save_source(session, store, root, operation_id, project + "/" + project_manifest.MANIFEST,
-                     (json.dumps(project_manifest.for_storage(manifest), indent=2) + "\n").encode())
-        data.setdefault("included_sources", []).append({"id": document_path, "name": path.stem.replace("_", " "),
-            "source_file": source_path, "filename": current["target"], "sha256": "", "size_bytes": -1, "start_page": 0})
+        _include_connected_source(session, store, root, operation_id, current, request, data)
     elif action == "import_html":
         from .html_attachments import add
         owner = _html_import_owner(current, request.get("source_project"))

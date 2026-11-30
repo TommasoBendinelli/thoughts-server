@@ -49,12 +49,14 @@ from . import (
     card_passage_moves,
     card_pending_moves,
     documents,
+    existing_documents,
     figures,
     guards,
     html_pages,
     pdf_links,
     pdf_moves,
     project_folders,
+    reading_overlays,
     review_cards,
     review_kinds,
 )
@@ -66,9 +68,10 @@ EMPTY_SHA256 = sha256_hex(b"")
 MAX_SEQUENCE_RECOVERIES = 3
 MAXIMUM_DEVICE_SEQUENCE = 2_147_483_647
 COMMANDS = (authoring.CREATE, authoring.CREATE_BATCH, authoring.REVISE, documents.CREATE_DOCUMENT,
-            build_inputs.PUBLISH_BUILD_INPUTS, *review_cards.COMMANDS, card_merges.MERGE_REVIEW_CARDS, pdf_moves.MOVE_PDF,
+            existing_documents.ADD_DOCUMENT, build_inputs.PUBLISH_BUILD_INPUTS, *review_cards.COMMANDS,
+            card_merges.MERGE_REVIEW_CARDS, pdf_moves.MOVE_PDF,
             build_status.BUILD_STATUS, *card_pending_moves.COMMANDS, card_passage_moves.MOVE_CARD_PASSAGE,
-            *project_folders.COMMANDS)
+            *project_folders.COMMANDS, *reading_overlays.COMMANDS)
 # A Library-project action refused because another device changed the Project
 # (thoughts_server.library_projects._mutate): read the catalogue again and resend.
 PROJECT_CHANGED = "changed on another device"
@@ -200,6 +203,8 @@ class ThoughtsClient:
         (create-document); never raises for a refusal."""
         if isinstance(request, dict) and request.get("command") == documents.CREATE_DOCUMENT:
             return self.create_document(request)
+        if isinstance(request, dict) and request.get("command") == existing_documents.ADD_DOCUMENT:
+            return self.add_document(request)
         if isinstance(request, dict) and request.get("command") == build_inputs.PUBLISH_BUILD_INPUTS:
             return self.publish_build_inputs(request)
         if isinstance(request, dict) and request.get("command") == card_passage_moves.MOVE_CARD_PASSAGE:
@@ -212,12 +217,16 @@ class ThoughtsClient:
             return self.pending_card_moves(request)
         if isinstance(request, dict) and request.get("command") == html_pages.ADD_HTML_PAGE:
             return self.add_html_page(request)
+        if isinstance(request, dict) and request.get("command") == html_pages.ADD_LIVE_PAGE:
+            return self.add_live_page(request)
         if isinstance(request, dict) and request.get("command") == pdf_moves.MOVE_PDF:
             return self.move_pdf(request)
         if isinstance(request, dict) and request.get("command") == build_status.BUILD_STATUS:
             return self.build_status(request)
         if isinstance(request, dict) and request.get("command") in project_folders.COMMANDS:
             return self.project_folders(request)
+        if isinstance(request, dict) and request.get("command") in reading_overlays.COMMANDS:
+            return self.reading_overlays(request)
         try:
             stripped, figure_list = figures.split_request(request)
             validated = authoring.validate_request(stripped)
@@ -302,7 +311,8 @@ class ThoughtsClient:
             # A thoughts-html: link the edit adds must name a page of the note's folder,
             # and a Library PDF link must name a PDF some Project selects (pdf_links.py).
             html_pages.check_links(self.api, path, text, authored.updated)
-            guard_warnings += pdf_links.check(self.api.library_projects, path, text, authored.updated)
+            guard_warnings += pdf_links.check(self.api.library_projects, path, text, authored.updated,
+                                              self._pdf_anchor_reader())
             if guard_warnings:
                 authored.result["warnings"] = list(authored.result.get("warnings") or []) + guard_warnings
         content = authored.updated.encode("utf-8")
@@ -400,6 +410,16 @@ class ThoughtsClient:
         """add-html-page: add or replace one HTML page of a docs folder (html_pages.py); never raises for a refusal."""
         try:
             return html_pages.add_page(self.api, request)
+        except authoring.AuthoringRefused as refusal:
+            return refusal.body()
+        except (ApiError, TransportError) as error:
+            return self._transport_failure(error)
+
+    def add_live_page(self, request: Any) -> dict[str, Any]:
+        """add-live-page: register a live page of a docs folder, a stub naming an address (html_pages.py);
+        never raises for a refusal."""
+        try:
+            return html_pages.add_live_page(self.api, request)
         except authoring.AuthoringRefused as refusal:
             return refusal.body()
         except (ApiError, TransportError) as error:
@@ -724,6 +744,17 @@ class ThoughtsClient:
         except (ApiError, TransportError):
             pass
         return found
+
+    def _pdf_anchor_reader(self) -> Callable[[str], dict[str, Any] | None]:
+        """pdf_links.check's anchors_reader: a Library PDF's anchors (GET /v1/pdf-anchors, with citations),
+        or None when the server does not list them (an older server: the build checks the anchor)."""
+        capable: list[bool] = []
+
+        def read(filename: str) -> dict[str, Any] | None:
+            if not capable:
+                capable.append(pdf_links.ANCHORS_CAPABILITY in (self.api.health().get("capabilities") or []))
+            return self.api.pdf_anchors(filename, citations=True) if capable[0] else None
+        return read
 
     def _ids_elsewhere(self, path: str) -> Callable[[Iterable[str]], str | None]:
         """The desktop's workspace uniqueness check, over every canonical source of the server."""
@@ -1050,7 +1081,7 @@ class ThoughtsClient:
             warnings: list[dict[str, Any]] = []
             for check in (lambda: html_pages.check_links(self.api, destination, destination_text, move.updated_destination),
                           lambda: pdf_links.check(self.api.library_projects, destination, destination_text,
-                                                  move.updated_destination)):
+                                                  move.updated_destination, self._pdf_anchor_reader())):
                 try:
                     warnings += check() or []
                 except authoring.AuthoringRefused as refusal:
@@ -1209,6 +1240,16 @@ class ThoughtsClient:
             result = {**result, "render_check": self._render_check(body["request_id"])}
         return result
 
+    def reading_overlays(self, request: Any) -> dict[str, Any]:
+        """add-reading-overlay, reading-overlays and remove-reading-overlay (reading_overlays.py); never raises
+        for a refusal. The server keeps an added overlay by its request_id, so no request record is kept here."""
+        try:
+            return reading_overlays.run(self.api, reading_overlays.validate(request))
+        except authoring.AuthoringRefused as refusal:
+            return refusal.body()
+        except (ApiError, TransportError) as error:
+            return self._transport_failure(error)
+
     def pending_card_moves(self, request: Any) -> dict[str, Any]:
         """pending-card-moves and cancel-pending-card-move (card_pending_moves.py); never raises for a refusal."""
         try:
@@ -1268,7 +1309,7 @@ class ThoughtsClient:
         # The checks proposals get (guards.py, pdf_links.py), on the whole new note.
         checked, guard_warnings = guards.rewrite_include_paths(path, validated.content)
         guards.check_markdown(path, checked, what="new document")
-        guard_warnings += pdf_links.check(self.api.library_projects, path, "", checked)
+        guard_warnings += pdf_links.check(self.api.library_projects, path, "", checked, self._pdf_anchor_reader())
         validated = dataclasses.replace(validated, content=checked)
         content = documents.content_bytes(validated)
         content_sha256 = self.api.upload(content)
@@ -1410,9 +1451,12 @@ class ThoughtsClient:
         if document is None or not isinstance(document.get("document_id"), str):
             record["include"] = None
             self.store.put(key, record)
+            if record.get("command") == existing_documents.ADD_DOCUMENT:
+                message = f"Thoughts accepted the change, but the Project does not list {record['source']}"
+            else:
+                message = f"The note was saved as {record['source']}, but the Project does not list it"
             raise authoring.AuthoringRefused(
-                "write_failed", f"The note was saved as {record['source']}, but the Project does not list it; "
-                "retry with the identical request and request_id.", retryable=True)
+                "write_failed", message + "; retry with the identical request and request_id.", retryable=True)
         # The server keeps the identity of a source declared before (a no-op include).
         record.update(document_id=document["document_id"], project=project.get("name"),
                       project_revision=project.get("revision"))
@@ -1430,7 +1474,8 @@ class ThoughtsClient:
         try:
             # The declared note, as the server answered; compose again if it differs from the plan.
             note = build_inputs.find_note(catalogue or self.api.library_projects(), build_inputs.InputsRequest(
-                request_id=record["request_id"], document_id=record["document_id"], project=None, filename=None))
+                request_id=record["request_id"], document_id=record["document_id"], project=None, filename=None),
+                connected=record.get("command") == existing_documents.ADD_DOCUMENT)
             payload = inputs.get("payload")
             if payload is None or (payload["target"], payload["project"]) != (note.target, note.folder):
                 inputs = record["inputs"] = self._composed(note)
@@ -1445,6 +1490,164 @@ class ThoughtsClient:
                 raise
             return {"status": "refused", "error_code": "build_inputs_refused",
                     "message": f"The server refused the build inputs: {error.detail}"}
+
+    # ------------------------------------------------------------------ existing files as documents
+
+    def add_document(self, request: Any) -> dict[str, Any]:
+        """Make an existing Markdown or LaTeX file of a Project's folder one of its documents (add-document), as
+        ticking it in the desktop's Manage documents does; never raises for a refusal.
+
+        Its PDF's build inputs are composed before anything changes (refused, nothing changed, when Thoughts
+        cannot give them); then the stages include (include_source) or show (set_document_published, for a
+        declared document that is unpublished), inputs, hide (only when the inputs could not follow a new
+        declaration after all) and rename, each saved before it is sent, so a retry with the same request_id
+        resumes and never declares the file twice."""
+        try:
+            validated = existing_documents.validate(request)
+        except authoring.AuthoringRefused as refusal:
+            return refusal.body()
+        digest = authoring.request_sha256(request)
+        key = f"{self.scope}#{validated.request_id}"
+        try:
+            with self.store.locked():
+                record = self.store.get(key)
+                if record is not None:
+                    if record.get("request_sha256") != digest:
+                        return error_body("request_conflict", "This request ID was already used with different arguments.")
+                    if record.get("status") == "applied":
+                        return {**record["result"], "replayed": True}
+                    return self._finish_added(key, record)
+                return self._start_added(key, digest, validated)
+        except Busy as busy:
+            return error_body("busy", str(busy))
+        except authoring.AuthoringRefused as refusal:
+            return refusal.body()
+        except (ApiError, TransportError) as error:
+            return self._transport_failure(error)
+
+    def _start_added(self, key: str, digest: str, validated: existing_documents.AddRequest) -> dict[str, Any]:
+        project = documents.resolve_project(self.api.library_projects(), validated.project)
+        folder = existing_documents.check_folder(project, validated.source)
+        current = self.api.source(validated.source)
+        if current is None or current.get("deleted"):
+            raise authoring.AuthoringRefused(
+                "unknown_source", f"{validated.source} is not a file of the Library on the server. A file written on "
+                "a computer reaches the server with that computer's next Sync; Sync it, then retry.",
+                source=validated.source)
+        if validated.format == "latex" and not documents.standalone_latex(
+                self.api.download(current["object_sha256"]).decode("utf-8", "replace")):
+            # The server's refusal (library_projects include_source), before its build inputs are composed.
+            raise authoring.AuthoringRefused(
+                "document_refused", f"Thoughts did not make {validated.source} a document of the Project "
+                f"{project.get('name')!r}: Choose a complete LaTeX document with a document class",
+                source=validated.source)
+        document = documents.find_document(project, validated.source)
+        record: dict[str, Any] = {
+            "status": "prepared", "command": existing_documents.ADD_DOCUMENT, "request_sha256": digest,
+            "request_id": validated.request_id, "conversation_id": validated.conversation_id,
+            "project_id": project["id"], "project": project.get("name"), "project_revision": project.get("revision"),
+            "name": validated.name, "source": validated.source, "folder": folder, "format": validated.format,
+            "include": None, "show": None, "hide": None, "rename": None, "warnings": [],
+        }
+        if document is not None and isinstance(document.get("document_id"), str):
+            record.update(document_id=document["document_id"], declared_before=True,
+                          published_before=documents.published(project, document["document_id"]))
+            if record["published_before"]:
+                stage = "rename" if validated.name is not None else "done"
+            else:
+                note = build_inputs.note_of(project, document, connected=True)
+                record["inputs"] = self._composed(note)
+                stage = "inputs"
+        else:
+            # A source the Project removed keeps its identity: the server keeps its PDF name for it.
+            removed = project.get("removed_identities") if isinstance(project.get("removed_identities"), dict) else {}
+            reused = removed.get(validated.source)
+            record.update(document_id=reused if isinstance(reused, str) and reused else str(uuid.uuid4()),
+                          declared_before=False, published_before=False)
+            note = build_inputs.planned_note(project, validated.source, record["document_id"], validated.format)
+            record["inputs"] = self._composed(note)
+            stage = "include"
+        record["stage"] = stage
+        self.store.put(key, record)
+        return self._finish_added(key, record)
+
+    def _finish_added(self, key: str, record: dict[str, Any]) -> dict[str, Any]:
+        catalogue = None
+        while record["stage"] != "done":
+            stage = record["stage"]
+            if stage == "include":
+                try:
+                    catalogue = self._include_document(key, record)
+                except authoring.AuthoringRefused as refusal:
+                    if refusal.code == "document_refused":
+                        self.store.delete(key)  # nothing changed; a retry starts again
+                    raise
+                record["stage"] = "inputs"
+            elif stage == "inputs":
+                record["build_inputs"] = self._new_document_inputs(key, record, catalogue)
+                if not self._has_inputs(record):
+                    if record["declared_before"]:
+                        # Nothing was changed: the document stays unpublished.
+                        self.store.delete(key)
+                        raise authoring.AuthoringRefused(
+                            "build_inputs_unavailable", f"{record['source']} stays unpublished: Thoughts could not "
+                            f"give its PDF build inputs ({record['build_inputs'].get('message')}), and a published "
+                            "document without them stops every build of the Library. Tick it in the Mac's Manage "
+                            "documents.", source=record["source"])
+                    record["stage"] = "hide"
+                else:
+                    record["stage"] = "show" if record["declared_before"] else self._added_after(record)
+            elif stage == "show":
+                catalogue = self._library_step(key, record, "show", catalogue)
+                record["stage"] = self._added_after(record)
+            elif stage == "hide":
+                catalogue = self._library_step(key, record, "hide", catalogue)
+                record["hidden"] = True
+                record["stage"] = self._added_after(record)
+            elif stage == "rename":
+                catalogue = self._library_step(key, record, "rename", catalogue)
+                # Sent only when the title differs (_library_change).
+                record["renamed"] = record.get("rename") is not None
+                record["stage"] = "done"
+            else:
+                raise authoring.AuthoringRefused("write_failed", f"Unknown request stage {stage!r}.")
+            self.store.put(key, record)
+        project = documents.project_by_id(catalogue or self.api.library_projects(), record["project_id"])
+        if project is None:
+            raise self._project_gone(record)
+        record.update(project=project.get("name"), project_revision=project.get("revision"))
+        published = documents.published(project, record["document_id"])
+        added = not record["published_before"]
+        result = {
+            "schema_version": 1, "accepted": True, "terminal": True,
+            "state": "document_added" if added else "document_renamed" if record.get("renamed") else "already_a_document",
+            "document_id": record["document_id"], "project_id": record["project_id"], "project": record["project"],
+            "project_revision": record.get("project_revision"), "source": record["source"], "folder": record["folder"],
+            "format": record["format"], "published": published, "request_id": record["request_id"],
+            "conversation_id": record["conversation_id"], "replayed": False,
+        }
+        document = documents.find_document(project, record["source"])
+        if document is not None:
+            result.update(name=document.get("name"), filename=document.get("filename"))
+        if record.get("build_inputs") is not None:
+            result["build_inputs"] = record["build_inputs"]
+        warnings = list(record.get("warnings") or []) + list((record.get("inputs") or {}).get("warnings") or [])
+        if record.get("hidden"):
+            warnings.append({"code": "document_unpublished", "message": (
+                f"{record['source']} was added unpublished, because Thoughts could not give its PDF build inputs "
+                f"({record['build_inputs'].get('message')}); a published document without them would stop every "
+                "build. Publish it in the Mac's Manage documents.")})
+        if warnings:
+            result["warnings"] = warnings
+        if self.render_check and added:
+            result["render_check"] = (self._render_check(record["request_id"]) if published else {
+                "status": "skipped", "message": "The document is unpublished, so the server does not build it."})
+        self.store.put(key, {**record, "status": "applied", "result": result})
+        return result
+
+    @staticmethod
+    def _added_after(record: dict[str, Any]) -> str:
+        return "rename" if record.get("name") is not None and not record.get("renamed") else "done"
 
     # ------------------------------------------------------------------ build inputs
 
@@ -1621,6 +1824,14 @@ class ThoughtsClient:
                 if "no longer in the Library" in error.detail:
                     raise self._project_gone(record) from error
                 extra: dict[str, Any] = {}
+                if step == "include" and record.get("command") == existing_documents.ADD_DOCUMENT:
+                    raise authoring.AuthoringRefused(
+                        "document_refused", f"Thoughts did not make {record['source']} a document of the Project "
+                        f"{record.get('project')!r}: {error.detail}", source=record["source"]) from error
+                if step == "show" and record.get("command") == existing_documents.ADD_DOCUMENT:
+                    raise authoring.AuthoringRefused(
+                        "document_refused", f"The build inputs of {record['source']} are registered, but Thoughts did "
+                        f"not publish the document: {error.detail}", source=record["source"]) from error
                 if step == "include":
                     message = (f"The note was saved as {record['source']}, but Thoughts did not add it to the "
                                f"Project: {error.detail}")
@@ -1667,6 +1878,10 @@ class ThoughtsClient:
 
     @staticmethod
     def _project_gone(record: dict[str, Any]) -> authoring.AuthoringRefused:
+        if record.get("command") == existing_documents.ADD_DOCUMENT:
+            return authoring.AuthoringRefused(
+                "unknown_project", f"The Project {record.get('project')!r} is no longer in the Library.",
+                source=record["source"])
         return authoring.AuthoringRefused(
             "unknown_project", f"The Project {record.get('project')!r} is no longer in the Library; the note was "
             f"saved as {record['source']} but is in no Project.", source=record["source"])

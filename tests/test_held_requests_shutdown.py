@@ -33,6 +33,7 @@ def held_paths(build_id: str) -> dict[str, str]:
         "inbox": "/v1/agent-notes/inbox?after=0&wait=30",
         "build": f"/v2/builds/{build_id}?wait_ms=30000",
         "state": "/v2/sync/state?wait_ms=25000",
+        "review drafts": "/v1/review-drafts/changes?wait=25",
     }
 
 
@@ -45,6 +46,7 @@ def assert_ordinary_answers(answers: dict[str, tuple[int, bytes]], etag: str) ->
     assert answers["inbox"][0] == 200 and json.loads(answers["inbox"][1])["notes"] == []
     assert answers["build"][0] == 200 and json.loads(answers["build"][1])["status"] == "queued"
     assert answers["state"] == (304, b"")
+    assert answers["review drafts"] == (200, b'{"changes":[],"cursor":0,"more":false}')
 
 
 def test_stopping_ends_every_held_request_at_once_with_its_ordinary_answer(settings, auth_headers):
@@ -76,7 +78,7 @@ def test_stopping_ends_every_held_request_at_once_with_its_ordinary_answer(setti
         return elapsed, len(done), answers, etag, (late.status_code, time.monotonic() - started)
 
     elapsed, done, answers, etag, late = run_with_app(settings, scenario)
-    assert done == 7
+    assert done == 8
     assert elapsed < 1.5, elapsed
     assert_ordinary_answers(answers, etag)
     # The trace stream ends as when its client goes away: the client reads on from its last event ID.

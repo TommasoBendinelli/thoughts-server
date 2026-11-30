@@ -806,6 +806,31 @@ def test_authenticated_project_api_creates_empty_project(settings, auth_headers)
         assert client.post("/v1/library/projects", headers=auth_headers, json=request).json() == response.json()
 
 
+def test_adding_a_broken_library_pdf_to_a_project_is_refused_with_422(settings, auth_headers):
+    """A Library PDF that cannot be read (imported before the import step opened PDFs) is refused
+    for good: 422 imported_pdf_invalid, not 409, so a client drops the change instead of retrying
+    it at every Sync with every later change waiting behind it (29 Nov 2026)."""
+    from dataclasses import replace
+    from fastapi.testclient import TestClient
+    from thoughts_server.api import create_app
+    with TestClient(create_app(replace(settings, docs_root=settings.worktree_root))) as client:
+        assert client.post("/v1/library/projects", headers=auth_headers,
+                           json=operation("create", name="Reading")).status_code == 200
+        with client.app.state.database.session_factory() as session:
+            store = client.app.state.object_store
+            bad = store.put_bytes(session, b"%PDF-1.7 cut off", "application/pdf")
+            session.add(Publication(filename="bad.pdf", project="", object_sha256=bad.sha256,
+                                    size_bytes=bad.size_bytes, metadata_json={"kind": "unlinked"}))
+            session.commit()
+        refused = client.post("/v1/library/projects", headers=auth_headers, json=operation(
+            "import", base_revision=1, filename="bad.pdf", sha256=bad.sha256))
+        assert refused.status_code == 422, refused.text
+        assert refused.json()["error_code"] == "imported_pdf_invalid"
+        stale = client.post("/v1/library/projects", headers=auth_headers, json=operation(
+            "rename", base_revision=7, name="Elsewhere"))
+        # A real conflict stays a 409.
+        assert stale.status_code == 409
+
 def test_removing_imported_document_does_not_restore_a_top_level_pdf(library):
     session, store, root = library
     pdf = store.put_bytes(session, pdf_bytes([200]), "application/pdf")
@@ -1140,8 +1165,11 @@ def test_invalid_import_cannot_replace_a_verified_project_pdf(library):
     session.add(Publication(filename="bad.pdf", project="", object_sha256=bad.sha256, size_bytes=11,
                             metadata_json={"kind": "unlinked"}))
     session.commit()
-    with pytest.raises(ValueError, match="Imported PDF is invalid"):
+    from thoughts_server.library_projects import ImportedPdfInvalid
+    with pytest.raises(ImportedPdfInvalid, match="Imported PDF is invalid") as refused:
         mutate(*library, operation("import", base_revision=3, filename="bad.pdf", sha256=bad.sha256))
+    # Refused for good (422 imported_pdf_invalid), not as a conflict to retry.
+    assert refused.value.error_code == "imported_pdf_invalid"
     session.rollback()
     # Rejected before the managed Project copy is written.
     assert not list(root.rglob("bad.pdf"))

@@ -25,6 +25,7 @@ from thoughts_server.review_retirement import (
     retired_review_cards,
 )
 from thoughts_server.schemas import OperationInput
+from real_pdf import real_pdf
 
 FIXTURE = Path(__file__).resolve().parents[1] / "protocol" / "fixtures" / "review-card-retire.json"
 DOCUMENT = "047d798c-07c0-4bfb-902a-fc5b9d78a170"
@@ -252,7 +253,7 @@ def test_retirement_does_not_change_the_card_record(client, settings):
 
 def test_document_sync_carries_the_retire_history_of_the_pdfs_cards(settings, auth_headers, tmp_path):
     with TestClient(create_app(replace(settings, docs_root=tmp_path / "docs"))) as client:
-        digest = upload(client, auth_headers, b"%PDF-1.7\nmanual\n")
+        digest = upload(client, auth_headers, real_pdf("manual"))
         imported = client.post("/v1/library/imports", headers=auth_headers, json={
             "document_id": DOCUMENT, "filename": "manual.pdf", "object_sha256": digest})
         assert imported.status_code == 200, imported.text

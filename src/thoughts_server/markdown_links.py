@@ -13,7 +13,8 @@ module decides which LaTeX command each one means, so a single resolver
   the folder into another source folder -- is \\CrossSourceLink.
 * ``[t](paper.pdf#anchor)`` -- a bare filename ending in .pdf, without any
   directory -- is \\PdfLink{paper}{anchor}: the imported PDF of this Project
-  with that Library filename, at a doc-anchor (no fragment: document-start).
+  with that Library filename, at an anchor (no fragment: document-start): a
+  doc-anchor: name, page.N or a named destination of the PDF (equation.1).
   The bare name always means the Library PDF, even when a file of that name
   happens to lie next to the document: imported PDFs are not files of the
   source folder, and a loose PDF there is no build input.
@@ -43,6 +44,9 @@ SOURCE_SUFFIXES = (".md", ".markdown", ".tex")
 SOURCE_LABEL_PREFIX = "source-label:"
 DOCUMENT_START = "document-start"
 PDF_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# document-start, page.N, a doc-anchor: name or a named destination of the PDF
+# (equation.1, section*.2, cite.doe:2020): doc_links.PDF_LINK_ANCHOR_PATTERN.
+PDF_ANCHOR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:*-]*$")
 SOURCE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 # The URI a Markdown link that cannot be a valid document link becomes; the
@@ -129,8 +133,9 @@ def _pdf_anchor(href: str, kind: str, target: str, key: str, fragment: str | Non
         return _invalid(href, f"invalid PDF key {key!r}; a Library PDF filename uses letters, "
                               "digits, dots, underscores or hyphens")
     anchor = fragment or DOCUMENT_START
-    if not PDF_IDENTIFIER.fullmatch(anchor):
-        return _invalid(href, f"invalid PDF anchor {anchor!r}; use document-start or a doc-anchor: name")
+    if not PDF_ANCHOR.fullmatch(anchor):
+        return _invalid(href, f"invalid PDF anchor {anchor!r}; use document-start, page.N, a doc-anchor: "
+                              "name or a named destination of the PDF such as equation.1")
     return DocumentLink(kind, target, anchor, href)
 
 

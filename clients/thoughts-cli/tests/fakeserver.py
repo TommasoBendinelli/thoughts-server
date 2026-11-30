@@ -43,8 +43,21 @@ def sha(data: bytes) -> str:
 
 
 def output(folder: str, relative: str) -> str:
-    """thoughts_server.source_owner.default_folder_output: hashed in the legacy ``documents`` spelling."""
+    """thoughts_server.source_owner.default_folder_output: hashed in the legacy ``documents`` spelling;
+    a connected docs-* folder's documents as connected_output names them."""
+    if folder.startswith("docs-"):
+        return connected_output(folder, relative)
     return "document_" + sha((folder.rsplit("/", 1)[0] + "/documents/" + relative).encode())[:20] + ".pdf"
+
+
+def connected_output(folder: str, relative: str) -> str:
+    """thoughts_server.library_projects.desktop_markdown_output and project_documents.component_output."""
+    if not relative.endswith(".tex"):
+        name = relative[len("markdown/source/"):] if relative.startswith("markdown/source/") else "folder:" + relative
+        return "document_" + sha(name.encode())[:20] + ".pdf"
+    path = PurePosixPath(relative)
+    stem = path.stem if path.parent.as_posix() == "tex/source" else path.stem + "_" + sha(relative.encode())[:12]
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{folder[5:]}_{stem}") + ".pdf"
 
 
 class FakeServer:
@@ -80,6 +93,11 @@ class FakeServer:
         # GET /v1/render-status answers by target, and GET /v1/builds/<id>/source-diff by build.
         self.render_status: dict[str, dict[str, Any]] = {}
         self.source_diffs: dict[str, dict[str, Any]] = {}
+        # GET /v1/health capabilities, and GET /v1/pdf-anchors answers by Library filename.
+        self.capabilities: list[str] = []
+        self.pdf_anchors: dict[str, dict[str, Any]] = {}
+        # include_source refusals only the server can make (its .ThoughtIgnore, its files on disk): source -> detail.
+        self.refused_includes: dict[str, str] = {}
 
     # ------------------------------------------------------------------ state helpers
 
@@ -129,8 +147,8 @@ class FakeServer:
         self.media_types[sha(content)] = media_type
         return sha(content)
 
-    def target_of(self, project_id: str, relative: str) -> str:
-        return output(self.projects[project_id]["folder"], relative)
+    def target_of(self, project_id: str, relative: str, folder: str | None = None) -> str:
+        return output(folder or self.projects[project_id]["folder"], relative)
 
     def put_snapshot(self, target: str, project: str, entries: list[dict[str, Any]],
                      policy: str = "source-closure-v2") -> dict[str, Any]:
@@ -144,12 +162,18 @@ class FakeServer:
         self.latest_snapshots[target] = record["sha256"]
         return record
 
-    def declare(self, project_id: str, relative: str, *, included: bool = True) -> str:
-        """Declare a document of the Project's default folder directly (as another device did)."""
+    def declare(self, project_id: str, relative: str, *, included: bool = True, folder: str | None = None) -> str:
+        """Declare a document of the Project's default folder (or of one of its connected ``folder``s) directly,
+        as another device did."""
         document_id = str(uuid.uuid4())
-        self.projects[project_id]["documents"].append({"document_id": document_id, "path": relative,
-                                                       "included": included})
+        declaration = {"document_id": document_id, "path": relative, "included": included}
+        if folder is not None:
+            declaration["folder"] = folder
+        self.projects[project_id]["documents"].append(declaration)
         return document_id
+
+    def folder_id(self, project: dict[str, Any], folder: str) -> str:
+        return project["folder_id"] if folder == project["folder"] else str(uuid.uuid5(uuid.NAMESPACE_URL, folder))
 
     def catalogue(self) -> dict[str, Any]:
         entries = []
@@ -164,19 +188,21 @@ class FakeServer:
                     "imported": True, "attachment_filename": pdf["filename"],
                     "managed_path": folder + "/" + pdf["filename"]})
             for declaration in project["documents"]:
-                source = folder + "/" + declaration["path"]
+                owner = declaration.get("folder", folder)
+                source = owner + "/" + declaration["path"]
                 listed[declaration["included"]].append({
                     "id": source, "document_id": declaration["document_id"],
                     "name": project["document_names"].get(declaration["document_id"],
                                                           PurePosixPath(declaration["path"]).stem.replace("_", " ")),
-                    "filename": output(folder, declaration["path"]), "sha256": "", "size_bytes": -1,
-                    "start_page": 0, "source_file": source, "source_project": folder,
+                    "filename": output(owner, declaration["path"]), "sha256": "", "size_bytes": -1,
+                    "start_page": 0, "source_file": source, "source_project": owner,
                     "included": declaration["included"], "published": declaration["included"]})
             connected = project.get("connected", [])
             entry = {"id": project["id"], "name": project["name"], "revision": project["revision"],
                      "source_folders": [{"project": item, "folder": item[5:]} for item in connected],
                      "target": "", "documents": listed[True],
-                     "unpublished_documents": listed[False], "sources": []}
+                     "unpublished_documents": listed[False], "sources": [],
+                     "removed_identities": dict(project.get("removed_identities", {}))}
             if project["configured"]:
                 entry["sources"] = [{"id": folder, "name": "Default source folder", "kind": "local",
                                      "folder_id": folder_id, "files": []}]
@@ -188,12 +214,14 @@ class FakeServer:
                                                                                 "path": pdf["filename"]},
                                    "format": "pdf", "included": pdf["included"]} for pdf in project["pdfs"]] + [
                                   {"document_id": declaration["document_id"],
-                                   "source": {"folder_id": folder_id, "path": declaration["path"]},
+                                   "source": {"folder_id": self.folder_id(project, declaration.get("folder", folder)),
+                                              "path": declaration["path"]},
                                    "format": "latex" if declaration["path"].endswith(".tex") else "markdown",
                                    "included": declaration["included"]} for declaration in project["documents"]],
                     "document_names": dict(project["document_names"]),
                     "rendering": {**{pdf["document_id"]: {"sha256": pdf["sha256"]} for pdf in project["pdfs"]},
-                                  **{declaration["document_id"]: {"output": output(folder, declaration["path"])}
+                                  **{declaration["document_id"]: {"output": output(declaration.get("folder", folder),
+                                                                                   declaration["path"])}
                                      for declaration in project["documents"]}}}
             entries.append(entry)
         return {"schema_version": 1, "projects": entries}
@@ -264,7 +292,17 @@ class FakeServer:
             diff = self.source_diffs.get(route.split("/")[3])
             return self._json(200, diff) if diff else self._json(422, {"detail": "no comparison"})
         if method == "GET" and route == "/v1/health":
-            return self._json(200, {"status": "ok", "capabilities": []})
+            return self._json(200, {"status": "ok", "capabilities": list(self.capabilities)})
+        if method == "GET" and route == "/v1/pdf-anchors":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            filename = query.get("filename", [""])[0]
+            listing = self.pdf_anchors.get(filename) or self.pdf_anchors.get(filename + ".pdf")
+            if listing is None:
+                return self._json(404, {"detail": "no such PDF", "error_code": "pdf_not_found"})
+            anchors = dict(listing["anchors"])
+            if query.get("citations", ["false"])[0] != "true":
+                anchors.pop("citations", None)
+            return self._json(200, {**listing, "anchors": anchors})
         return self._json(404, {"detail": "Not Found"})
 
     def _publish(self, publication: dict[str, Any]) -> tuple[int, bytes]:
@@ -331,13 +369,17 @@ class FakeServer:
                                                                                          "source-closure-v2"}:
             return self._json(422, {"detail": "invalid build input snapshot"})
         target, folder = request.get("target"), request.get("project")
-        project = next((item for item in self.projects.values() if item["folder"] == folder), None)
+        project = next((item for item in self.projects.values()
+                        if folder == item["folder"] or folder in item.get("connected", [])), None)
         # Published or not: the server registers a declared note's inputs either way.
         declared = project is not None and any(
-            self.target_of(project["id"], declaration["path"]) == target for declaration in project["documents"])
+            declaration.get("folder", project["folder"]) == folder
+            and self.target_of(project["id"], declaration["path"], folder) == target
+            for declaration in project["documents"])
         if not declared:
             return self._json(409, {"detail": "build input snapshot does not match the Library source project"})
-        selected = {folder + "/" + pdf["filename"]: pdf["sha256"] for pdf in project["pdfs"] if pdf["included"]}
+        selected = {project["folder"] + "/" + pdf["filename"]: pdf["sha256"] for pdf in project["pdfs"]
+                    if pdf["included"]}
         for entry in request["entries"]:
             path = entry["path"]
             if entry["role"] in {"asset", "generated"} and not path.startswith(folder + "/"):
@@ -369,22 +411,33 @@ class FakeServer:
             return self._json(409, {"detail": "This project changed on another device. Sync and try again"})
         action = request.get("action")
         if action == "include_source":
-            source, prefix = request.get("source_file", ""), project["folder"] + "/"
-            relative = source[len(prefix):]
+            source = request.get("source_file", "")
+            owner = next((item for item in [project["folder"], *project.get("connected", [])]
+                          if source.startswith(item + "/")), None)
             current = self.sources.get(source)
-            if (not source.startswith(prefix) or current is None or current["deleted"]
+            refusal = self.refused_includes.get(source)
+            if refusal is not None:
+                return self._json(409, {"detail": refusal})
+            relative = source[len(owner) + 1:] if owner else ""
+            if (owner is None or current is None or current["deleted"]
                     or PurePosixPath(relative).suffix.lower() not in {".tex", ".md", ".markdown"}):
-                return self._json(409, {"detail": "Choose a Markdown or LaTeX document in this project's folder"})
+                return self._json(409, {"detail": "Choose a Markdown or LaTeX document in this project's folder"
+                                        if owner == project["folder"] else "Choose a source document in this project"})
             text = re.sub(r"(?<!\\)%.*", "", self.text(source))
             if relative.endswith(".tex") and not (re.search(r"(?m)^\s*\\documentclass\b", text)
                                                   and re.search(r"\\begin\s*\{document\}", text)):
                 return self._json(409, {"detail": "Choose a complete LaTeX document with a document class"})
-            if not any(declaration["path"] == relative for declaration in project["documents"]):
-                project["documents"].append({"document_id": request.get("new_document_id") or str(uuid.uuid4()),
-                                             "path": relative, "included": True})
+            if not any(declaration["path"] == relative and declaration.get("folder", project["folder"]) == owner
+                       for declaration in project["documents"]):
+                declaration = {"document_id": request.get("new_document_id") or str(uuid.uuid4()),
+                               "path": relative, "included": True}
+                if owner != project["folder"]:
+                    declaration["folder"] = owner
+                project["documents"].append(declaration)
         elif action == "rename_document":
             declaration = next((item for item in project["documents"] if request.get("document_id")
-                                in {item["document_id"], project["folder"] + "/" + item["path"]}), None)
+                                in {item["document_id"], item.get("folder", project["folder"]) + "/" + item["path"]}),
+                               None)
             if declaration is None:
                 return self._json(409, {"detail": "The document is no longer in this project"})
             name = request.get("name")

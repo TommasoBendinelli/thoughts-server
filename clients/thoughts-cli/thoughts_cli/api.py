@@ -161,6 +161,16 @@ class ServerApi:
             raise TransportError(f"HEAD /v1/objects/{sha256}: the server returned no object size") from None
         return {"size_bytes": size, "media_type": headers.get("content-type")}
 
+    def pdf_anchors(self, filename: str, *, citations: bool = False) -> dict[str, Any] | None:
+        """GET /v1/pdf-anchors?filename=<Library filename>: the anchors a \\PdfLink can name in it, or None."""
+        query = urllib.parse.urlencode({"filename": filename, **({"citations": "true"} if citations else {})})
+        try:
+            return self.json("GET", "/v1/pdf-anchors?" + query)
+        except ApiError as error:
+            if error.status == 404:
+                return None
+            raise
+
     def html_pages(self, folder: str) -> dict[str, Any]:
         """GET /v1/html-pages?folder=<docs-x>: {pages: [...], unlisted_pages: [...]} (html_pages.py)."""
         return self.json("GET", "/v1/html-pages?" + urllib.parse.urlencode({"folder": folder}))

@@ -19,7 +19,7 @@ from test_component_cache import declare
 #   * the change CANNOT alter compiled output (logging, timing, sandbox set-up, comments):
 #     write only the new hash here. No cache entry is lost.
 RECORDED_COMPILER_OUTPUT_VERSION = 1
-RECORDED_COMPILER_SOURCES_SHA256 = "375c4cf5c90b5d58dded4e060427dfbfcc8a311eb01e1c12748cd6eca1976f51"
+RECORDED_COMPILER_SOURCES_SHA256 = "83fb3b2929fa41a570054d836d77967bdedf681f7e0ff639f84e6a844a074ddf"
 
 
 def test_compiler_sources_are_recorded_with_the_output_version():

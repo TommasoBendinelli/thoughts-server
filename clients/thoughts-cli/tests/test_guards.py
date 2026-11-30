@@ -202,6 +202,74 @@ def test_markdown_pdf_links_are_checked_in_markdown_form(client, server):
     assert bad["error_code"] == "invalid_link" and bad["links"][0]["command"] == "markdown_link"
 
 
+# A listing as GET /v1/pdf-anchors answers it (thoughts-server protocol/pdf-links.md).
+ANCHORS = {"schema_version": 1, "page_count": 2, "pages": {"count": 2, "names": "page.1 to page.2"},
+           "anchors": {"doc_anchors": [{"name": "main-result", "page": 2, "label": ""},
+                                       {"name": "twice", "page": 1, "label": "",
+                                        "problem": "2 doc-anchor: annotations have this name, so a link to it "
+                                                   "stays inactive"}],
+                       "equations": [{"name": "equation.1", "page": 1, "label": "(1) x = y"},
+                                     {"name": "equation.2", "page": 2, "label": "(2) y = z"}],
+                       "sections": [{"name": "section*.3", "page": 2, "label": "Acknowledgments"}],
+                       "citations": [{"name": "cite.doe:2020", "page": 2, "label": "Doe, J."}]},
+           "citation_count": 1, "unlinkable_destinations": [], "labels_complete": True}
+
+
+@pytest.fixture
+def anchored(server):
+    server.capabilities.append(pdf_links.ANCHORS_CAPABILITY)
+    server.pdf_anchors[PAPER + ".pdf"] = ANCHORS
+    return server
+
+
+def test_named_destinations_page_anchors_and_doc_anchors_are_accepted(client, anchored):
+    # 2026-11-19: an agent had to ask for a hand-made anchor to link "(Eq. 1)" of a paper.
+    links = " ".join(f"\\PdfLink{{{PAPER}}}{{{anchor}}}{{x}}" for anchor in (
+        "equation.1", "section*.3", "cite.doe:2020", "page.2", "main-result", "document-start"))
+    result = propose(client, anchored, TEX, "A.\n", 2, 2, f"See {links}.\n")
+    assert result["accepted"], result
+    markdown = propose(client, anchored, MD, "# N\n", 2, 2, f"[Eq. 2]({PAPER}.pdf#equation.2), "
+                       f"[thanks]({PAPER}.pdf#section*.3)\n")
+    assert markdown["accepted"], markdown
+
+
+def test_an_anchor_the_pdf_lacks_is_refused_with_the_closest_names(client, anchored):
+    result = propose(client, anchored, TEX, "A.\n", 2, 2,
+                     f"See \\PdfLink{{{PAPER}}}{{equation.7}}{{Eq. 7}}, \\PdfLink{{{PAPER}}}{{page.5}}{{p. 5}} and "
+                     f"\\PdfLink{{{PAPER}}}{{twice}}{{t}}.\n")
+    assert result["error_code"] == "invalid_link", result
+    equation, page, twice = result["links"]
+    assert equation["reason"] == "pdf_anchor_not_found"
+    assert "Close names: equation.1, equation.2" in equation["message"]
+    assert "pdf_anchors" in equation["message"]
+    assert equation["suggestion"] == f"\\PdfLink{{{PAPER}}}{{equation.1}}{{Eq. 7}}"
+    assert page["reason"] == "pdf_anchor_not_found" and "which has 2 page(s)" in page["message"]
+    assert page["suggestion"] == f"\\PdfLink{{{PAPER}}}{{page.2}}{{p. 5}}"
+    assert twice["reason"] == "pdf_anchor_not_found" and "2 doc-anchor: annotations" in twice["message"]
+    assert twice["suggestion"] == f"\\PdfLink{{{PAPER}}}{{document-start}}{{t}}"
+    markdown = propose(client, anchored, MD, "# N\n", 2, 2, f"[Eq]({PAPER}.pdf#eq.2)\n")
+    assert markdown["error_code"] == "invalid_link"
+    assert markdown["links"][0]["suggestion"] == f"[Eq]({PAPER}.pdf#equation.2)"
+
+
+def test_anchors_are_left_to_the_build_when_the_server_cannot_list_them(client, server):
+    # An older server: no capability, so no listing is asked for.
+    result = propose(client, server, TEX, "A.\n", 2, 2, f"See \\PdfLink{{{PAPER}}}{{equation.7}}{{x}}.\n")
+    assert result["accepted"], result
+    assert not [call for call in client.api.calls if call[1].startswith("/v1/pdf-anchors")]
+    # A server that lists anchors but not this PDF's (not found): the build decides too.
+    server.capabilities.append(pdf_links.ANCHORS_CAPABILITY)
+    result = propose(client, server, TEX, "A.\n", 2, 2, f"See \\PdfLink{{{PAPER}}}{{equation.8}}{{x}}.\n")
+    assert result["accepted"], result
+
+
+def test_anchor_characters(client, anchored):
+    assert pdf_links.ANCHOR.fullmatch("section*.10") and pdf_links.ANCHOR.fullmatch("cite.doe:2020")
+    result = propose(client, anchored, TEX, "A.\n", 2, 2, f"See \\PdfLink{{{PAPER}}}{{has space}}{{x}}.\n")
+    assert result["error_code"] == "invalid_link"
+    assert result["links"][0]["reason"] == "invalid_pdf_anchor"
+
+
 def test_links_already_in_the_source_are_not_checked():
     text = "\\PdfLink{absent}{document-start}{old}\n"
     assert pdf_links.check(lambda: pytest.fail("no catalogue needed"), TEX, text, text + "More.\n") == []
@@ -260,3 +328,31 @@ def test_an_unbalanced_replacement_explains_how_to_repair():
                                     "start_line": 1, "end_line": 1, "replacement": "}\n", "explanation": "x",
                                     "conversation_id": CONVERSATION, "request_id": str(uuid.uuid4())})
     assert "Thoughts accepts that selection" in refused.value.message
+
+
+def test_a_web_link_to_the_open_in_thoughts_page_is_refused_with_the_thoughts_link(client, server):
+    # 2026-11-19: an agent replaced a Thoughts link with \href{<server>/open/document/<id>?...}, the
+    # server's Open in Thoughts page, and the reader opened the browser instead of the note.
+    pdf = server.add_pdf("p-other", "Fluid_paper.pdf", b"%PDF-1.4 fluid")
+    note = server.declare("p-other", "tex/source/irt.tex")
+    base = "https://thoughts.example.org/open/document/"
+    result = propose(client, server, TEX, "A.\n", 2, 2,
+                     f"See the \\href{{{base}{note}?page=5&first=1}}{{IRT note}} and "
+                     f"\\href{{{base}{pdf['document_id']}?page=3&first=1&version={'a' * 64}}}{{Eq. 1}}.\n")
+    assert result["error_code"] == "invalid_link", result
+    by_text = {link["text"].split("}{")[-1]: link for link in result["links"]}
+    assert {link["reason"] for link in result["links"]} == {"server_page_link"}
+    assert "suggestion" not in by_text["IRT note}"]  # a note of a default folder: the message says what to write
+    in_folder = pdf_links._server_page_suggestion(
+        pdf_links.ServerPageLink(note, 1, "", "IRT note", False, 1),
+        {"document_id": note, "source_file": "docs-concepts/tex/source/irt.tex"}, TEX)
+    assert in_folder == "\\CrossSourceLink{docs-concepts/tex/source/irt.tex}{document-start}{IRT note}"
+    assert by_text["Eq. 1}"]["suggestion"] == "\\PdfLink{Fluid_paper}{page.3}{Eq. 1}"
+    assert "browser" in result["message"]
+    markdown = propose(client, server, MD, "# N\n", 2, 2, f"[paper]({base}{pdf['document_id']}?page=2)\n")
+    assert markdown["error_code"] == "invalid_link"
+    assert markdown["links"][0]["suggestion"] == "[paper](Fluid_paper.pdf#page.2)"
+    # Other web links, and such a link already in the source, are not refused.
+    assert propose(client, server, TEX, "A.\n", 2, 2, "See \\href{https://example.org/open/document/x}{x}.\n")["accepted"]
+    kept = f"Old \\href{{{base}{note}?page=1}}{{IRT}}.\n"
+    assert propose(client, server, TEX, f"A.\n{kept}", 1, 1, "B.\n")["accepted"]

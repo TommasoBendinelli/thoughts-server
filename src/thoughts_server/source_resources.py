@@ -7,7 +7,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .source_owner import is_default_folder, owner_of
+from .source_owner import is_default_folder, is_owner, owner_of
 
 PROJECT_STYLE_OVERRIDE_NAME = "manual_style_override.sty"
 SOURCE_RESOURCE_KINDS = frozenset({"project_style", "project_style_override", "html_attachment"})
@@ -16,11 +16,16 @@ MAX_HTML_BYTES = 100_000_000
 
 
 def is_html_source_path(path: str, project: str) -> bool:
-    """HTML belongs to the project's source tree, including nested folders."""
-    parts = path.split("/")
+    """HTML belongs to the project's source tree (``tex/`` or ``markdown/``), including nested folders.
+
+    ``project`` is a source folder: a connected ``docs-*`` folder or a Project's default folder
+    (``.thoughts/projects/<id>/default``). Every segment after it is a plain name.
+    """
+    if not isinstance(path, str) or not is_owner(project) or not path.startswith(project + "/"):
+        return False
+    parts = path[len(project) + 1:].split("/")
     return (
-        bool(re.fullmatch(r"docs-[A-Za-z0-9_.-]+", project))
-        and len(parts) >= 3 and parts[0] == project and parts[1] in {"tex", "markdown"}
+        len(parts) >= 2 and parts[0] in {"tex", "markdown"}
         and all(part and not part.startswith(".") for part in parts)
         and not any(ord(c) < 32 or c in "\\\\?#%" for c in path)
         and PurePosixPath(path).suffix.lower() in {".html", ".htm"}
@@ -55,12 +60,11 @@ def project_style_override_path(project: str) -> str | None:
 
 def source_resource_kind(path: str, project: str) -> str | None:
     override = project_style_override_path(project)
-    if override is None:
-        return None
-    if path == override.replace("manual_style_override.sty", "manual_style.sty"):
+    if override is not None and path == override.replace("manual_style_override.sty", "manual_style.sty"):
         return "project_style"
-    if path == override:
+    if override is not None and path == override:
         return "project_style_override"
+    # A default folder has no shared style, but HTML pages like a connected folder.
     if is_html_source_path(path, project):
         return "html_attachment"
     return None
@@ -244,6 +248,9 @@ def source_change_affects_publication(
     from .html_attachments import MANIFEST
     if path == f"{project}/{MANIFEST}":
         # The folder's HTML page list is read by every build of its documents, not by the
-        # compiler: each PDF carries the listed pages (protocol/html-pages.md 1).
-        return True
+        # compiler: a PDF carries the listed pages it links, the folder's first PDF all of
+        # them (protocol/html-pages.md 1). One that carries only the pages it links is judged
+        # by those pages (html_pages.publication_lacks_listed_pages), not by any change of the list.
+        from .html_pages import carried_page_set
+        return carried_page_set(metadata) is None
     return not existed_at_build

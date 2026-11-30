@@ -148,15 +148,14 @@ def materialize_workspace_attachments(session, store, workspace: Path, projects)
 
     changed = 0
     for project in sorted(set(projects)):
-        from .source_owner import is_default_folder, is_owner
+        from .source_owner import is_owner
         if not is_owner(project):
             raise ProjectAttachmentError("invalid attachment project")
         if project not in configured:
             continue
         from .html_attachments import materialize
-        # HTML attachments belong to connected docs-* folders only.
-        if not is_default_folder(project):
-            materialize(store, workspace, project)
+        # Connected docs-* folders and default folders both have HTML pages.
+        materialize(store, workspace, project)
         for attachment in load_project_attachments(workspace / project):
             obj = session.get(ObjectRecord, attachment.sha256)
             if obj is None:

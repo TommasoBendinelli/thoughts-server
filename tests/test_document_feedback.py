@@ -16,6 +16,7 @@ from thoughts_server.api import create_app
 from thoughts_server.database import Database
 from thoughts_server.models import Entity, Operation
 from thoughts_server.object_store import ObjectStore
+from real_pdf import real_pdf
 
 DOCUMENT = "c1e62ecc-2dfb-4259-97cc-e319b1186848"
 OTHER_DOCUMENT = "047d798c-07c0-4bfb-902a-fc5b9d78a170"
@@ -287,8 +288,8 @@ def test_invalid_fields_are_refused_for_the_whole_batch(client, auth_headers):
 def test_document_sync_carries_the_non_deleted_feedback_of_the_target_document(
         settings, auth_headers, tmp_path):
     with TestClient(create_app(replace(settings, docs_root=tmp_path / "docs"))) as client:
-        for document_id, filename, body in ((DOCUMENT, "manual.pdf", b"%PDF-1.7\nmanual\n"),
-                                            (OTHER_DOCUMENT, "other.pdf", b"%PDF-1.7\nother\n")):
+        for document_id, filename, body in ((DOCUMENT, "manual.pdf", real_pdf("manual")),
+                                            (OTHER_DOCUMENT, "other.pdf", real_pdf("other"))):
             digest = upload(client, auth_headers, body)
             imported = client.post("/v1/library/imports", headers=auth_headers, json={
                 "document_id": document_id, "filename": filename, "object_sha256": digest})
@@ -452,10 +453,39 @@ def test_drawings_are_consistent(client, auth_headers):
     assert response.status_code == 422
     response = post(client, auth_headers, feedback_operation(1, polarity="neutral", kind="other", drawing=STROKES))
     assert response.status_code == 422
+    # In an HTML attachment a drawing needs the snapshot it was drawn on; on the PDF it has none.
     in_page = drawing_operation(1, drawing=STROKES, view="html_attachment")
     in_page["payload"]["anchor"]["pdf"]["regions"] = []
     in_page["payload"]["anchor"]["html_attachment"] = ATTACHMENT
     assert post(client, auth_headers, in_page).status_code == 422
+    assert post(client, auth_headers, drawing_operation(1, drawing={**STROKES, "snapshot": SNAPSHOT})).status_code == 422
+
+
+SNAPSHOT = {"object_sha256": "c" * 64, "media_type": "image/png", "width": 1600, "height": 1000}
+
+
+def html_drawing_operation(sequence: int, **fields) -> dict:
+    operation = drawing_operation(sequence, view="html_attachment", **fields)
+    anchor = operation["payload"]["anchor"]
+    anchor["pdf"]["regions"] = []
+    anchor["html_attachment"] = ATTACHMENT
+    anchor["page_state"] = {"hash": "#plots"}
+    return operation
+
+
+# 10.1 (18 Nov: the pencil on an HTML page of interactive plots did nothing).
+def test_a_drawing_in_an_html_attachment_is_made_on_a_snapshot(client, auth_headers):
+    assert "document_feedback_html_drawing_v1" in client.get("/v1/health").json()["capabilities"]
+    identifier = str(uuid.uuid4())
+    drawing = {**STROKES, "snapshot": SNAPSHOT}
+    assert outcome(client, auth_headers, html_drawing_operation(1, feedback_id=identifier, drawing=drawing)) == "applied"
+    record = stored(client, identifier).payload
+    assert record["view"] == "html_attachment" and record["drawing"]["snapshot"] == SNAPSHOT
+    assert record["anchor"]["html_attachment"] == ATTACHMENT and record["anchor"]["pdf"]["regions"] == []
+    for snapshot in ({**SNAPSHOT, "object_sha256": "C" * 64}, {**SNAPSHOT, "media_type": "image/gif"},
+                     {**SNAPSHOT, "width": 0}, {**SNAPSHOT, "height": 1.5}, {k: v for k, v in SNAPSHOT.items() if k != "width"}):
+        response = post(client, auth_headers, html_drawing_operation(1, drawing={**STROKES, "snapshot": snapshot}))
+        assert response.status_code == 422, snapshot
 
 
 TEXT_BOX = {"rect": [0.12, 0.33, 0.35, 0.35], "font_size": 0.0145}
@@ -519,3 +549,88 @@ def test_kinds_are_consistent(client, auth_headers):
                    {"polarity": "neutral", "kind": "other", "resolved_at": "yesterday"}):
         response = post(client, auth_headers, feedback_operation(1, **change))
         assert response.status_code == 422, change
+
+
+def test_pdf_retention_keeps_the_snapshot_of_a_drawing_in_an_html_attachment(client, settings, auth_headers):
+    database = Database(settings.database_url)
+    store = ObjectStore(settings.object_root)
+    with database.session_factory() as session:
+        picture = store.put_bytes(session, b"\x89PNG\r\n\x1a\nsnapshot", "image/png").sha256
+        session.commit()
+    drawing = {**STROKES, "snapshot": {**SNAPSHOT, "object_sha256": picture}}
+    assert outcome(client, auth_headers, html_drawing_operation(1, drawing=drawing)) == "applied"
+    with database.session_factory() as session:
+        assert picture in pdf_retention._card_attachment_ids(session)
+
+
+# 13. Pictures added to a comment (the user, 20 November: "also add pictures" to feedback).
+PICTURE = {"object_sha256": "d" * 64, "media_type": "image/jpeg", "width": 1200, "height": 900}
+
+
+def test_a_comment_carries_pictures_and_an_edit_changes_them(client, auth_headers):
+    assert "document_feedback_pictures_v1" in client.get("/v1/health").json()["capabilities"]
+    identifier = str(uuid.uuid4())
+    second = {**PICTURE, "object_sha256": "e" * 64, "media_type": "image/png"}
+    assert outcome(client, auth_headers, feedback_operation(1, feedback_id=identifier, polarity="negative", comment="Like this",
+                                                            pictures=[PICTURE, second])) == "applied"
+    assert stored(client, identifier).payload["pictures"] == [PICTURE, second]
+    # An edit removes one; every kind of comment and a text box can carry them.
+    assert outcome(client, auth_headers, feedback_operation(2, feedback_id=identifier, revision=2, polarity="negative",
+                                                            updated_at="2026-10-28T09:00:00.000Z", pictures=[second])) == "applied"
+    assert stored(client, identifier).payload["pictures"] == [second]
+    assert outcome(client, auth_headers, feedback_operation(3, polarity="neutral", kind="question", pictures=[PICTURE])) == "applied"
+    assert outcome(client, auth_headers, text_operation(4, text_box=TEXT_BOX, pictures=[PICTURE])) == "applied"
+    assert outcome(client, auth_headers, feedback_operation(5, pictures=[])) == "applied"
+
+
+def test_pictures_are_consistent(client, auth_headers):
+    for pictures in ([{**PICTURE, "object_sha256": "D" * 64}], [{**PICTURE, "media_type": "image/gif"}],
+                     [{**PICTURE, "width": 0}], [{**PICTURE, "height": 1.5}], [PICTURE, PICTURE],
+                     [{**PICTURE, "object_sha256": f"{n:x}" * 64} for n in range(9)], "picture.png"):
+        response = post(client, auth_headers, feedback_operation(1, pictures=pictures))
+        assert response.status_code == 422, pictures
+    # A drawing is its strokes.
+    assert post(client, auth_headers, drawing_operation(1, drawing=STROKES, pictures=[PICTURE])).status_code == 422
+
+
+def test_pdf_retention_keeps_every_picture_also_for_a_deleted_record(client, settings, auth_headers):
+    database = Database(settings.database_url)
+    store = ObjectStore(settings.object_root)
+    with database.session_factory() as session:
+        first = store.put_bytes(session, b"\xff\xd8\xff photo one", "image/jpeg").sha256
+        second = store.put_bytes(session, b"\x89PNG\r\n\x1a\nscreenshot", "image/png").sha256
+        session.commit()
+    pictures = [{**PICTURE, "object_sha256": first}, {**PICTURE, "object_sha256": second, "media_type": "image/png"}]
+    assert outcome(client, auth_headers, feedback_operation(1, deleted=True, pictures=pictures)) == "applied"
+    with database.session_factory() as session:
+        kept = pdf_retention._card_attachment_ids(session)
+    assert first in kept and second in kept
+
+
+# 14.
+def test_a_star_is_an_edit_kept_with_the_record(client, auth_headers):
+    capabilities = client.get("/v1/health", headers=auth_headers).json()["capabilities"]
+    assert "document_feedback_star_v1" in capabilities
+    identifier = str(uuid.uuid4())
+    assert outcome(client, auth_headers, feedback_operation(1, feedback_id=identifier, polarity="negative", comment="Define it")) == "applied"
+    assert "starred" not in stored(client, identifier).payload
+    starred = feedback_operation(2, feedback_id=identifier, revision=2, polarity="negative", comment="Define it", starred=True)
+    assert outcome(client, auth_headers, starred) == "applied"
+    assert stored(client, identifier).payload["starred"] is True
+    # Taken away: the field goes.
+    plain = feedback_operation(3, feedback_id=identifier, revision=3, polarity="negative", comment="Define it")
+    assert outcome(client, auth_headers, plain) == "applied"
+    assert "starred" not in stored(client, identifier).payload
+    # A drawing can be starred too.
+    drawn = str(uuid.uuid4())
+    assert outcome(client, auth_headers, drawing_operation(4, feedback_id=drawn, drawing=STROKES, starred=True)) == "applied"
+    assert stored(client, drawn).payload["starred"] is True
+
+
+def test_a_star_is_a_boolean_and_means_nothing_on_a_comment(client, auth_headers):
+    for value in ("yes", 1, "true", {}):
+        response = post(client, auth_headers, feedback_operation(1, polarity="positive", starred=value))
+        assert response.status_code == 422, value
+    # An app that does not know stars keeps the field when a starred like becomes a comment: accepted.
+    comment = feedback_operation(1, polarity="neutral", kind="other", comment="A note", starred=True)
+    assert outcome(client, auth_headers, comment) == "applied"

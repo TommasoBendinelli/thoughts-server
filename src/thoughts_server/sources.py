@@ -800,6 +800,11 @@ def _apply_source(
         conflicted = conflict_count > 0
         outcome = "conflict" if conflicted else "merged"
     conflicted = conflict_count > 0
+    if not conflicted:
+        # A shared Project's replica keeps its configuration (protocol/project-links.md 3).
+        from .project_links import guard_member_write
+        guard_member_write(session, store, device_id, request.path,
+                           None if current is None or current.deleted else current_bytes, merged)
     if project_relative == ".ThoughtIgnore" and not conflicted:
         from .thought_ignore import ThoughtIgnore
 
@@ -888,6 +893,8 @@ def _apply_source(
     )
     session.add(operation)
     session.flush()
+    from .project_links import stamp_operation
+    stamp_operation(operation)
     _advance_render_frontier(session, operation)
     if conflicted:
         if twin is None:
@@ -1143,6 +1150,8 @@ def _apply_source_delete(
     current_sha = EMPTY_SHA256 if current.deleted else current.sha256
     if request.base_revision != current.revision or request.base_sha256 != current_sha:
         raise SourceApplyError("canonical source changed before the confirmed deletion")
+    from .project_links import guard_member_write, stamp_operation
+    guard_member_write(session, store, device_id, request.path, None if current.deleted else base, None)
     empty_record = store.put_bytes(session, b"", "text/plain; charset=utf-8")
     new_revision = current.revision + 1
     operation = Operation(
@@ -1171,6 +1180,7 @@ def _apply_source_delete(
     )
     session.add(operation)
     session.flush()
+    stamp_operation(operation)
     _advance_render_frontier(session, operation)
     current.revision = new_revision
     current.sha256 = EMPTY_SHA256
@@ -1648,6 +1658,10 @@ def _resolve_conflict(
                                                 recorded=_recorded_proposals(session))
         outcome = "conflict" if conflict_count else "merged"
     result_deleted = source.deleted and result_content == current_content
+    from .project_links import guard_member_write, stamp_operation
+    if not conflict_count:
+        guard_member_write(session, store, device_id, source.path, None if source.deleted else current_content,
+                           None if result_deleted else result_content)
     result_record = store.put_bytes(session, result_content, "text/x-tex; charset=utf-8")
     if conflict_count:
         # The same clash already open (the same resolution against the same versions) is
@@ -1691,6 +1705,7 @@ def _resolve_conflict(
             render_impact=source_render_impact(source.path),
         )
         session.add(operation)
+        stamp_operation(operation)
         if twin is None:
             session.add(
                 SourceConflict(
@@ -1750,6 +1765,7 @@ def _resolve_conflict(
     )
     session.add(operation)
     session.flush()
+    stamp_operation(operation)
     _advance_render_frontier(session, operation)
     source.revision += 1
     source.sha256 = result_sha256

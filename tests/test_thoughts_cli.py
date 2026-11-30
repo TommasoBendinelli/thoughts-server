@@ -584,7 +584,7 @@ def test_create_document_never_stops_the_librarys_builds(library, settings, auth
     if refused:
         def refuse(*_args, **_kwargs):
             raise BuildInputError("build input object is unavailable: x")
-        monkeypatch.setattr(api_module, "register_build_input_snapshot", refuse)
+        monkeypatch.setattr(api_module, "register_device_build_inputs", refuse)
     checks, failures = [], []
     gap = {"open": False}
     send = agent.api.request

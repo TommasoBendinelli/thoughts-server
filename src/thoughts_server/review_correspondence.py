@@ -8,7 +8,7 @@ import math
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 
 CorrespondenceState = Literal[
     "exact_text",
@@ -115,7 +115,17 @@ class ReviewPdfLocation(BaseModel):
     # LaTeX reproduced this occurrence from text placed elsewhere, e.g. a
     # table-of-contents entry for a heading. Clients anchor markers elsewhere.
     duplicate: bool = False
+    # A pending proposal's word: whether it differs from the original text. Readers highlight only the changed
+    # ones when any location of the proposal says so. Absent (not null) where unknown.
+    changed: bool | None = None
     proof: ReviewPlacementProof
+
+    @model_serializer(mode="wrap")
+    def omit_unknown_changed(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("changed") is None:
+            data.pop("changed", None)
+        return data
 
     @model_validator(mode="after")
     def valid_geometry(self) -> ReviewPdfLocation:

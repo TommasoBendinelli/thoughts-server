@@ -371,6 +371,223 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /v1/project-links:
+    get:
+      summary: Get Project Links
+      description: This Library's shared-Project links (protocol/project-links.md 9.3).
+      operationId: get_project_links_v1_project_links_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Get Project Links V1 Project Links Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/project-shares:
+    get:
+      tags:
+      - sharing
+      summary: Project Shares
+      description: A Project's shares and pending invitations (protocol/project-links.md 14.1).
+      operationId: project_shares_v1_project_shares_get
+      parameters:
+      - name: project_id
+        in: query
+        required: true
+        schema:
+          type: string
+          title: Project Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    post:
+      tags:
+      - sharing
+      summary: Share With
+      description: Share a Project with a username, or invite an email address (14.2).
+      operationId: share_with_v1_project_shares_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShareRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/project-shares/{link_id}:
+    delete:
+      tags:
+      - sharing
+      summary: Stop Sharing
+      description: Stop a share; the other person keeps a copy that no longer follows (14.3).
+      operationId: stop_sharing_v1_project_shares__link_id__delete
+      parameters:
+      - name: link_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Link Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/project-invitations/{invitation_id}:
+    delete:
+      tags:
+      - sharing
+      summary: Withdraw Invitation
+      operationId: withdraw_invitation_v1_project_invitations__invitation_id__delete
+      parameters:
+      - name: invitation_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Invitation Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/project-invitations/lookup:
+    post:
+      tags:
+      - sharing
+      summary: Look Up Invitation
+      description: 'The join page: what an invitation is for (no account needed; the secret is in the body).'
+      operationId: look_up_invitation_v1_project_invitations_lookup_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              additionalProperties: true
+              type: object
+              title: Body
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/project-invitations/accept:
+    post:
+      tags:
+      - sharing
+      summary: Accept Invitation
+      description: 'The join page: make the person''s account, or sign in to theirs, and share the Project (14.4).'
+      operationId: accept_invitation_v1_project_invitations_accept_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              additionalProperties: true
+              type: object
+              title: Body
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /v1/html-pages:
     get:
       summary: Get Html Pages
@@ -408,7 +625,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
       description: 'A docs folder''s HTML pages (protocol/html-pages.md): every folder''s listed pages,
-        or with folder one folder''s together with pages only its latest build inputs carry (unlisted_pages).'
+        or with folder one folder''s together with pages only its latest build inputs carry (unlisted_pages).
+        A live page has live_url, a snapshot snapshot_of and snapshot_at (protocol/html-live-pages.md).'
     post:
       summary: Post Html Pages
       operationId: post_html_pages_v1_html_pages_post
@@ -446,7 +664,8 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       description: Add, replace or remove pages of one folder in one change of its page list; each change
         names the page's current object (base_sha256). 409 html_page_changed, html_page_object_unavailable;
-        422 invalid_folder, invalid_html_page_path, invalid_html_page, invalid_request (protocol/html-pages.md).
+        422 invalid_folder, invalid_html_page_path, invalid_html_page (also a malformed live page stub,
+        protocol/html-live-pages.md), invalid_request (protocol/html-pages.md).
   /v1/html-editions/{pdf_sha256}:
     get:
       summary: Get Html Edition
@@ -481,6 +700,732 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /v1/pdf-anchors:
+    get:
+      summary: Get Pdf Anchors
+      description: 'The anchors a \PdfLink can name in one PDF (protocol/pdf-links.md):
+        its doc-anchor: annotations and its named destinations (equation.1, figure.caption.3,
+        subsection.2.1, appendix.A, …), grouped, each with its 1-based page and a short
+        label of the text there, and the page count for page.N. Name the PDF with exactly
+        one of pdf_sha256, filename (its Library filename, .pdf optional) and document_id.
+        Citations (cite.*) only with citations=true; citation_count always. Capability
+        pdf_link_named_destinations_v1.'
+      operationId: get_pdf_anchors_v1_pdf_anchors_get
+      parameters:
+      - name: pdf_sha256
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Pdf Sha256
+      - name: filename
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Filename
+      - name: document_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Document Id
+      - name: citations
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Citations
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: 'The listing: schema_version, pdf_sha256, filename and document_id
+            (when named by them), page_count, anchors {group: [{name, page, label, problem?,
+            replaces_destination?}]}, pages {count, names}, citation_count,
+            unlinkable_destinations, labels_complete.'
+          content:
+            application/json:
+              schema: {}
+        '404':
+          description: pdf_not_found
+        '422':
+          description: invalid_pdf_anchor_request, not_a_pdf or pdf_unreadable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/pdf-locate:
+    post:
+      summary: Locate In Pdf
+      description: 'Where a quote of its text or an anchor is in a Library PDF, for agent note links
+        to a place in a PDF (protocol/agent-notes.md, Links to a place in a PDF). A quote is searched
+        from page (1-based) or the anchor''s page on, whitespace and hyphens at line ends ignored,
+        case kept; the first occurrence wins. Coordinates are PDF points of the page, origin at the
+        bottom left of its crop box. Capability agent_note_link_targets_v1.'
+      operationId: locate_in_pdf_v1_pdf_locate_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                filename:
+                  type: string
+                  maxLength: 512
+                  description: The PDF's Library filename (.pdf optional), in any Project. Exactly one
+                    of filename and document_id.
+                document_id:
+                  type: string
+                  maxLength: 512
+                  description: The PDF's document id.
+                quote:
+                  type: string
+                  maxLength: 300
+                  description: Text of the PDF to find (at most 300 characters once whitespace runs are
+                    one space).
+                page:
+                  type: integer
+                  minimum: 1
+                  description: 1-based page (as printed) where the search for quote starts; without
+                    quote or anchor, the top left of that page.
+                anchor:
+                  type: string
+                  description: A PdfLink anchor (document-start, page.N, a named destination such as
+                    equation.1, a doc-anchor name; protocol/pdf-links.md).
+              additionalProperties: true
+              title: Request
+      responses:
+        '200':
+          description: 'page (0-based), x and y (the top left of the place), rect [x0, y0, x1, y1]
+            (the matched glyphs, their union on the first page of the match; null for an anchor or a
+            page), page_count, text (the PDF''s text that matched, for a quote), filename,
+            document_id and pdf_sha256.'
+          content:
+            application/json:
+              schema: {}
+        '404':
+          description: 'not_found: no such PDF, quote (detail and closest give the longest beginning
+            of the quote the PDF has) or anchor.'
+        '413':
+          description: The request is larger than 16 KiB.
+        '422':
+          description: invalid_pdf_locate_request, not_a_pdf or pdf_unreadable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/reading-overlays:
+    post:
+      summary: Add Reading Overlay
+      description: 'Lay an agent''s reading guide over a Library PDF: marks (read, skim, skip, note) with
+        comments, each placed by a quote, a from_quote/to_quote range or an anchor (protocol/reading-overlays.md
+        3.1). Idempotent by request_id for 24 h. Capability reading_overlays_v1.'
+      operationId: add_reading_overlay_v1_reading_overlays_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '201':
+          description: '{overlay: the reading_overlay record, placed: N, not_placed: [{index, field, code
+            (not_found, range_too_long, scanned_page), detail, closest?}], open_url, replayed: false}'
+          content:
+            application/json:
+              schema: {}
+        '200':
+          description: 'The same request_id and body again: the first answer, replayed: true'
+        '404':
+          description: 'not_found: no such PDF, or no overlay replace_overlay_id names'
+        '409':
+          description: request_id_reused
+        '410':
+          description: overlay_deleted
+        '413':
+          description: 'request_too_large: the body is larger than 1 MiB'
+        '422':
+          description: invalid_reading_overlay (field), no_marks_placed (not_placed), overlay_document_mismatch,
+            overlay_too_large, not_a_pdf, pdf_unreadable
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - request_id
+              - title
+              - author
+              - marks
+              properties:
+                request_id:
+                  type: string
+                  format: uuid
+                  description: Makes the call idempotent for 24 h (protocol/reading-overlays.md 3.1).
+                filename:
+                  type: string
+                  maxLength: 512
+                  description: The PDF's Library filename (.pdf optional). Exactly one of filename and document_id.
+                document_id:
+                  type: string
+                  maxLength: 512
+                title:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                summary:
+                  type: string
+                  maxLength: 4000
+                author:
+                  type: object
+                  required:
+                  - agent
+                  additionalProperties: false
+                  properties:
+                    agent:
+                      type: string
+                      pattern: '[a-z][a-z0-9_-]{0,31}'
+                    label:
+                      type: string
+                      maxLength: 80
+                    conversation_id:
+                      type: string
+                      maxLength: 128
+                    conversation_url:
+                      type: string
+                marks:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    type: object
+                    required:
+                    - kind
+                    additionalProperties: false
+                    description: A passage, as quote (+ page), from_quote + to_quote (+ page) or anchor
+                      (+ to_quote).
+                    properties:
+                      kind:
+                        type: string
+                        enum:
+                        - read
+                        - skim
+                        - skip
+                        - note
+                      comment:
+                        type: string
+                        maxLength: 2000
+                      quote:
+                        type: string
+                        maxLength: 300
+                      page:
+                        type: integer
+                        minimum: 1
+                      from_quote:
+                        type: string
+                        maxLength: 300
+                      to_quote:
+                        type: string
+                        maxLength: 300
+                      anchor:
+                        type: string
+                replace_overlay_id:
+                  anyOf:
+                  - type: string
+                    format: uuid
+                  - type: 'null'
+              additionalProperties: false
+    get:
+      summary: List Reading Overlays
+      description: The reading overlays of a document, newest first, with snapshot current or earlier and
+        each mark's page and quote (protocol/reading-overlays.md 3.2). Capability reading_overlays_v1.
+      operationId: list_reading_overlays_v1_reading_overlays_get
+      parameters:
+      - name: filename
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            maxLength: 512
+          - type: 'null'
+          title: Filename
+      - name: document_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            maxLength: 512
+          - type: 'null'
+          title: Document Id
+      - name: include_deleted
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Deleted
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: '{document_id, filename, pdf_sha256 (the current PDF, or null), overlays: [{overlay_id,
+            title, summary, author, document, snapshot, revision, created_at, updated_at, deleted, open_url,
+            marks: [{mark_id, kind, comment, page, quote}]}]}'
+          content:
+            application/json:
+              schema: {}
+        '404':
+          description: not_found
+        '422':
+          description: invalid_reading_overlay
+  /v1/reading-overlays/{overlay_id}:
+    delete:
+      summary: Remove Reading Overlay
+      description: 'Delete a reading overlay: a tombstone (revision + 1, deleted: true); on a deleted one
+        nothing is written (already_deleted: true). Capability reading_overlays_v1.'
+      operationId: remove_reading_overlay_v1_reading_overlays__overlay_id__delete
+      parameters:
+      - name: overlay_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Overlay Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: '{overlay: the record (the tombstone), already_deleted}'
+          content:
+            application/json:
+              schema: {}
+        '404':
+          description: not_found
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/review-drafts/changes:
+    get:
+      summary: Review Draft Changes
+      description: 'The review-draft changes (drafts and tombstones) with a sequence above after, oldest first,
+        at most 200; without after (or after=0, or after above the highest sequence) every current draft and
+        the Library''s highest sequence. wait (0..25 s): when there is nothing to answer, wait that long for
+        a change of any device (protocol/review-drafts.md 2.4). Capability review_drafts_v1.'
+      operationId: review_draft_changes_v1_review_drafts_changes_get
+      parameters:
+      - name: after
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'An integer: the cursor of the last answer; none for every draft.'
+          title: After
+        description: 'An integer: the cursor of the last answer; none for every draft.'
+      - name: wait
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'An integer, 0 to 25: how many seconds to wait for a change.'
+          title: Wait
+        description: 'An integer, 0 to 25: how many seconds to wait for a change.'
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: '{changes: [draft or tombstone], cursor, more}'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - changes
+                - cursor
+                - more
+                properties:
+                  changes:
+                    type: array
+                    items:
+                      anyOf:
+                      - type: object
+                        required:
+                        - card_id
+                        - before_tags
+                        - before_note
+                        - based_on_answer_at
+                        - revision
+                        - sequence
+                        - updated_at
+                        - from_this_device
+                        properties:
+                          card_id:
+                            type: string
+                          before_tags:
+                            type: array
+                            items:
+                              type: string
+                          before_note:
+                            type: string
+                          based_on_answer_at:
+                            anyOf:
+                            - type: string
+                            - type: 'null'
+                          revision:
+                            type: integer
+                          sequence:
+                            type: integer
+                          updated_at:
+                            type: string
+                          from_this_device:
+                            type: boolean
+                      - type: object
+                        required:
+                        - card_id
+                        - deleted
+                        - reason
+                        - revision
+                        - sequence
+                        - updated_at
+                        - from_this_device
+                        properties:
+                          card_id:
+                            type: string
+                          deleted:
+                            type: boolean
+                            const: true
+                          reason:
+                            type: string
+                            enum:
+                            - answered
+                            - cleared
+                          revision:
+                            type: integer
+                          sequence:
+                            type: integer
+                          updated_at:
+                            type: string
+                          from_this_device:
+                            type: boolean
+                  cursor:
+                    type: integer
+                  more:
+                    type: boolean
+        '400':
+          description: 'invalid_review_draft: after or wait is not an integer'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/review-drafts/{card_id}:
+    get:
+      summary: Get Review Draft
+      description: The card's review draft (protocol/review-drafts.md 2.3). Capability review_drafts_v1.
+      operationId: get_review_draft_v1_review_drafts__card_id__get
+      parameters:
+      - name: card_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Card Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: The draft
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - card_id
+                - before_tags
+                - before_note
+                - based_on_answer_at
+                - revision
+                - sequence
+                - updated_at
+                - from_this_device
+                properties:
+                  card_id:
+                    type: string
+                  before_tags:
+                    type: array
+                    items:
+                      type: string
+                  before_note:
+                    type: string
+                  based_on_answer_at:
+                    anyOf:
+                    - type: string
+                    - type: 'null'
+                  revision:
+                    type: integer
+                  sequence:
+                    type: integer
+                  updated_at:
+                    type: string
+                  from_this_device:
+                    type: boolean
+        '404':
+          description: 'review_draft_not_found: no draft, or it was deleted'
+        '422':
+          description: 'invalid_review_draft: not JSON, a field of the wrong type or out of its limits, an
+            invalid card_id'
+    put:
+      summary: Put Review Draft
+      description: Store the before step of a review card being answered; the last write wins. No tags and
+        an empty or blank note clear it (the tombstone, reason cleared); the same content again changes nothing
+        (protocol/review-drafts.md 2.1). Capability review_drafts_v1.
+      operationId: put_review_draft_v1_review_drafts__card_id__put
+      parameters:
+      - name: card_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Card Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: The draft, or the tombstone
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - type: object
+                  required:
+                  - card_id
+                  - before_tags
+                  - before_note
+                  - based_on_answer_at
+                  - revision
+                  - sequence
+                  - updated_at
+                  - from_this_device
+                  properties:
+                    card_id:
+                      type: string
+                    before_tags:
+                      type: array
+                      items:
+                        type: string
+                    before_note:
+                      type: string
+                    based_on_answer_at:
+                      anyOf:
+                      - type: string
+                      - type: 'null'
+                    revision:
+                      type: integer
+                    sequence:
+                      type: integer
+                    updated_at:
+                      type: string
+                    from_this_device:
+                      type: boolean
+                - type: object
+                  required:
+                  - card_id
+                  - deleted
+                  - reason
+                  - revision
+                  - sequence
+                  - updated_at
+                  - from_this_device
+                  properties:
+                    card_id:
+                      type: string
+                    deleted:
+                      type: boolean
+                      const: true
+                    reason:
+                      type: string
+                      enum:
+                      - answered
+                      - cleared
+                    revision:
+                      type: integer
+                    sequence:
+                      type: integer
+                    updated_at:
+                      type: string
+                    from_this_device:
+                      type: boolean
+        '413':
+          description: 'review_draft_too_large: a body above 128 KiB'
+        '422':
+          description: 'invalid_review_draft: not JSON, a field of the wrong type or out of its limits, an
+            invalid card_id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                before_tags:
+                  type: array
+                  maxItems: 64
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 200
+                  description: The before step's tags in pick order (tag names, as in answers).
+                before_note:
+                  type: string
+                  maxLength: 20000
+                based_on_answer_at:
+                  anyOf:
+                  - type: string
+                    format: date-time
+                  - type: 'null'
+                  description: The card's last recorded answer when the before step began; null when it was
+                    never answered.
+    delete:
+      summary: Delete Review Draft
+      description: 'Delete the card''s review draft (reason answered or cleared, default cleared): the tombstone,
+        also when there was no draft; a tombstone deleted again changes nothing (protocol/review-drafts.md
+        2.2). Capability review_drafts_v1.'
+      operationId: delete_review_draft_v1_review_drafts__card_id__delete
+      parameters:
+      - name: card_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Card Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: The tombstone
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - card_id
+                - deleted
+                - reason
+                - revision
+                - sequence
+                - updated_at
+                - from_this_device
+                properties:
+                  card_id:
+                    type: string
+                  deleted:
+                    type: boolean
+                    const: true
+                  reason:
+                    type: string
+                    enum:
+                    - answered
+                    - cleared
+                  revision:
+                    type: integer
+                  sequence:
+                    type: integer
+                  updated_at:
+                    type: string
+                  from_this_device:
+                    type: boolean
+        '413':
+          description: 'review_draft_too_large: a body above 128 KiB'
+        '422':
+          description: 'invalid_review_draft: not JSON, a field of the wrong type or out of its limits, an
+            invalid card_id'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  enum:
+                  - answered
+                  - cleared
+                  default: cleared
   /v1/library:
     get:
       summary: Library
@@ -2624,6 +3569,235 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /v1/web/login:
+    post:
+      tags:
+      - web
+      summary: Web Login
+      description: Open a browser session with a password, or an invite and a new password (protocol/web-app.md).
+      operationId: web_login_v1_web_login_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebLoginRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/web/session:
+    get:
+      tags:
+      - web
+      summary: Web Session
+      operationId: web_session_v1_web_session_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/web/logout:
+    post:
+      tags:
+      - web
+      summary: Web Logout
+      operationId: web_logout_v1_web_logout_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/web/password:
+    post:
+      tags:
+      - web
+      summary: Web Password
+      description: 'A web session changes its own login''s password (current_password
+        required); any other device
+
+        of the Library creates a login or sets a new password for it (username required).'
+      operationId: web_password_v1_web_password_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebPasswordRequest'
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/apps/sign-in:
+    post:
+      tags:
+      - apps
+      summary: App Sign In
+      description: Sign an app in with a password, or an invite and a new password (protocol/app-sign-in.md
+        1).
+      operationId: app_sign_in_v1_apps_sign_in_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppSignInRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/apps/invites:
+    post:
+      tags:
+      - apps
+      summary: Create Invite
+      description: Give a login an invite, creating the login if needed (protocol/app-sign-in.md 2).
+      operationId: create_invite_v1_apps_invites_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InviteRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/apps/devices:
+    get:
+      tags:
+      - apps
+      summary: Devices
+      description: Signed-in apps and open web sessions, newest first (protocol/app-sign-in.md 3).
+      operationId: devices_v1_apps_devices_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/apps/devices/{device_id}/sign-out:
+    post:
+      tags:
+      - apps
+      summary: Sign Out Device
+      description: Disable a listed device and its source_sync device (protocol/app-sign-in.md 3).
+      operationId: sign_out_device_v1_apps_devices__device_id__sign_out_post
+      parameters:
+      - name: device_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Device Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /v1/agent-notes:
     post:
       summary: Create Agent Note
@@ -2764,6 +3938,61 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentNoteList'
+        '400':
+          description: invalid_agent_note
+        '404':
+          description: agent_note_not_found
+        '409':
+          description: agent_note_conflict
+        '413':
+          description: agent_note_too_large
+        '415':
+          description: unsupported_image
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/agent-notes/changes:
+    get:
+      summary: Agent Note Changes
+      description: 'Waits (0..30 s) until any device adds a note or a reply, then answers
+        the new change token. It records nothing: the caller is not an inbox listener,
+        delivers nothing and listens for no reply, so a desktop app can show new notes
+        at once without making a phone look present.'
+      operationId: agent_note_changes_v1_agent_notes_changes_get
+      parameters:
+      - name: after
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            maxLength: 64
+          - type: 'null'
+          title: After
+      - name: wait
+        in: query
+        required: false
+        schema:
+          type: number
+          default: 0
+          title: Wait
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
         '400':
           description: invalid_agent_note
         '404':
@@ -4328,6 +5557,597 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /v1/problem-reports/access:
+    get:
+      tags:
+      - problem-reports
+      summary: Problem Report Access
+      description: Whether this device may send reports (always) and read them (the
+        server's own Library).
+      operationId: problem_report_access_v1_problem_reports_access_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/problem-reports:
+    post:
+      tags:
+      - problem-reports
+      summary: Send Problem Report
+      description: 'Keep a report: description, optional screenshot and logs (2).'
+      operationId: send_problem_report_v1_problem_reports_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    get:
+      tags:
+      - problem-reports
+      summary: List Problem Reports
+      description: Newest first, with how many are new and handled (3).
+      operationId: list_problem_reports_v1_problem_reports_get
+      parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: all
+          title: Status
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 100
+          title: Limit
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/problem-reports/{report_id}:
+    get:
+      tags:
+      - problem-reports
+      summary: Get Problem Report
+      operationId: get_problem_report_v1_problem_reports__report_id__get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/problem-reports/{report_id}/screenshot:
+    get:
+      tags:
+      - problem-reports
+      summary: Problem Report Screenshot
+      operationId: problem_report_screenshot_v1_problem_reports__report_id__screenshot_get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/problem-reports/{report_id}/logs/{index}:
+    get:
+      tags:
+      - problem-reports
+      summary: Problem Report Log
+      operationId: problem_report_log_v1_problem_reports__report_id__logs__index__get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - name: index
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Index
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/problem-reports/{report_id}/status:
+    post:
+      tags:
+      - problem-reports
+      summary: Set Problem Report Status
+      description: Mark a report handled, or new again.
+      operationId: set_problem_report_status_v1_problem_reports__report_id__status_post
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatusRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/agent-settings:
+    get:
+      tags:
+      - server-agents
+      summary: Get Agent Settings
+      description: 'The person''s server agent settings: provider, the key''s last
+        4 characters and state, model, caps and today''s spending; never the key (protocol/server-agents.md).'
+      operationId: get_agent_settings_v1_agent_settings_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: '{provider, available, configured, key_last4, key_status, key_checked_at,
+            model, session_cap_usd, day_cap_usd, defaults, models, usage_today} (protocol/server-agents.md 3).'
+          content:
+            application/json:
+              schema: {}
+        '403':
+          description: 'error_code forbidden: the server agent''s own device.'
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    put:
+      tags:
+      - server-agents
+      summary: Put Agent Settings
+      description: Set the API key (checked with the Claude API first), the model
+        and the caps in USD; fields left out stay as they are.
+      operationId: put_agent_settings_v1_agent_settings_put
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentSettingsUpdate'
+      responses:
+        '200':
+          description: The settings as GET answers them.
+          content:
+            application/json:
+              schema: {}
+        '403':
+          description: 'error_code forbidden: the server agent''s own device.'
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: 'Validation Error, or a refused setting: error_code invalid_agent_settings,
+            key_rejected (the Claude API refused the key; nothing saved) or model_unavailable.'
+          content:
+            application/json:
+              schema: {}
+        '503':
+          description: 'error_code key_check_unavailable (the Claude API could not be asked; nothing saved)
+            or server_agents_unavailable.'
+          content:
+            application/json:
+              schema: {}
+    delete:
+      tags:
+      - server-agents
+      summary: Delete Agent Settings
+      description: Forget the API key and the settings (back to the defaults); spending
+        records stay.
+      operationId: delete_agent_settings_v1_agent_settings_delete
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '204':
+          description: Successful Response
+        '403':
+          description: 'error_code forbidden: the server agent''s own device.'
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/agent-settings/usage:
+    get:
+      tags:
+      - server-agents
+      summary: Agent Usage
+      description: Spending per UTC day (newest first) and the latest sessions with
+        their costs.
+      operationId: agent_usage_v1_agent_settings_usage_get
+      parameters:
+      - name: days
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 31
+          minimum: 1
+          default: 7
+          title: Days
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: '{days: [{day, cost_usd, api_calls, input_tokens, output_tokens, cache_creation_input_tokens,
+            cache_read_input_tokens}], sessions: [...], session_cap_usd, day_cap_usd} (protocol/server-agents.md 3).'
+          content:
+            application/json:
+              schema: {}
+        '403':
+          description: 'error_code forbidden: the server agent''s own device.'
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/app-updates/android:
+    get:
+      tags:
+      - app-updates
+      summary: List App Updates
+      description: This Library's Android builds, newest first (2).
+      operationId: list_app_updates_v1_app_updates_android_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppUpdateListing'
+        '401':
+          description: No device token of this Library
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    put:
+      tags:
+      - app-updates
+      summary: Upload App Update
+      description: 'Add a build: the raw APK as the body (3).'
+      operationId: upload_app_update_v1_app_updates_android_put
+      parameters:
+      - name: version_code
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'Required: the APK''s versionCode, 1 to 2147483647'
+          title: Version Code
+        description: 'Required: the APK''s versionCode, 1 to 2147483647'
+      - name: version_name
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'Required: the APK''s versionName, 1 to 64 printable characters'
+          title: Version Name
+        description: 'Required: the APK''s versionName, 1 to 64 printable characters'
+      - name: signing_sha256
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'Required: the signing certificate''s SHA-256, 64 hex digits,
+            colons allowed'
+          title: Signing Sha256
+        description: 'Required: the signing certificate''s SHA-256, 64 hex digits,
+          colons allowed'
+      - name: notes
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: What changed, at most 4000 characters
+          title: Notes
+        description: What changed, at most 4000 characters
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppUpdateBuild'
+        '200':
+          description: Already listed (the same bytes)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppUpdateBuild'
+        '401':
+          description: No device token of this Library
+        '409':
+          description: version_not_newer
+        '413':
+          description: apk_too_large
+        '422':
+          description: apk_invalid, invalid_version_code, invalid_version_name, invalid_signing_sha256,
+            invalid_notes
+        '507':
+          description: no_room
+      requestBody:
+        required: true
+        content:
+          application/vnd.android.package-archive:
+            schema:
+              type: string
+              format: binary
+  /v1/app-updates/android/{sha256}.apk:
+    get:
+      tags:
+      - app-updates
+      summary: Download App Update
+      description: One build's APK (4).
+      operationId: download_app_update_v1_app_updates_android__sha256__apk_get
+      parameters:
+      - name: sha256
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Sha256
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: The APK's bytes
+          content:
+            application/vnd.android.package-archive:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: No device token of this Library
+        '404':
+          description: build_not_found
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/app-updates/android/{sha256}:
+    delete:
+      tags:
+      - app-updates
+      summary: Delete App Update
+      description: Remove one build, say one uploaded by mistake (5).
+      operationId: delete_app_update_v1_app_updates_android__sha256__delete
+      parameters:
+      - name: sha256
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Sha256
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '204':
+          description: Successful Response
+        '401':
+          description: No device token of this Library
+        '404':
+          description: build_not_found
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
 components:
   headers:
     XThoughtsTraceId:
@@ -4337,6 +6157,186 @@ components:
         type: string
         format: uuid
   schemas:
+    AppUpdateBuild:
+      properties:
+        version_code:
+          type: integer
+          title: Version Code
+        version_name:
+          type: string
+          title: Version Name
+        sha256:
+          type: string
+          title: Sha256
+        size_bytes:
+          type: integer
+          title: Size Bytes
+        signing_sha256:
+          type: string
+          title: Signing Sha256
+        notes:
+          type: string
+          title: Notes
+        published_at:
+          type: string
+          title: Published At
+        url:
+          type: string
+          title: Url
+      type: object
+      required:
+      - version_code
+      - version_name
+      - sha256
+      - size_bytes
+      - signing_sha256
+      - notes
+      - published_at
+      - url
+      title: AppUpdateBuild
+    AppUpdateListing:
+      properties:
+        platform:
+          type: string
+          title: Platform
+        builds:
+          items:
+            $ref: '#/components/schemas/AppUpdateBuild'
+          type: array
+          title: Builds
+      type: object
+      required:
+      - platform
+      - builds
+      title: AppUpdateListing
+    StatusRequest:
+      properties:
+        status:
+          type: string
+          title: Status
+      type: object
+      required:
+      - status
+      title: StatusRequest
+    ShareRequest:
+      properties:
+        project_id:
+          type: string
+          title: Project Id
+        username:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Username
+        email:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Email
+      type: object
+      required:
+      - project_id
+      title: ShareRequest
+    WebLoginRequest:
+      properties:
+        username:
+          type: string
+          maxLength: 64
+          title: Username
+        password:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: Password
+        invite:
+          anyOf:
+          - type: string
+            maxLength: 128
+          - type: 'null'
+          title: Invite
+        new_password:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: New Password
+      type: object
+      required:
+      - username
+      title: WebLoginRequest
+    WebPasswordRequest:
+      properties:
+        password:
+          type: string
+          maxLength: 256
+          title: Password
+        current_password:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: Current Password
+        username:
+          anyOf:
+          - type: string
+            maxLength: 64
+          - type: 'null'
+          title: Username
+      type: object
+      required:
+      - password
+      title: WebPasswordRequest
+    AppSignInRequest:
+      properties:
+        username:
+          anyOf:
+          - type: string
+            maxLength: 64
+          - type: 'null'
+          title: Username
+        password:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: Password
+        invite:
+          anyOf:
+          - type: string
+            maxLength: 128
+          - type: 'null'
+          title: Invite
+        new_password:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: New Password
+        device_name:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: Device Name
+        platform:
+          anyOf:
+          - type: string
+            maxLength: 16
+          - type: 'null'
+          title: Platform
+      type: object
+      title: AppSignInRequest
+    InviteRequest:
+      properties:
+        username:
+          type: string
+          maxLength: 64
+          title: Username
+      type: object
+      required:
+      - username
+      title: InviteRequest
     StandaloneValidationRequest:
       properties:
         bundle_sha256:
@@ -4416,6 +6416,32 @@ components:
       - source
       - toolchain_sha256
       title: StandaloneValidationRecord
+    AgentSettingsUpdate:
+      properties:
+        api_key:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Api Key
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model
+        session_cap_usd:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Session Cap Usd
+        day_cap_usd:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Day Cap Usd
+      additionalProperties: false
+      type: object
+      title: AgentSettingsUpdate
+      description: 'PUT /v1/agent-settings: every field optional; only what is given changes.'
     AgentProposalResolutionRecord:
       properties:
         operation_id:
@@ -5712,6 +7738,7 @@ components:
           - pdf_link_override
           - proposal
           - proposal_event
+          - reading_overlay
           - review_correspondence_review
           - resolution
           - review_card
@@ -7366,22 +9393,34 @@ components:
           - type: 'null'
           title: Message
         media_type:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Media Type
         image_width:
-          type: integer
+          anyOf:
+          - type: integer
+          - type: 'null'
           title: Image Width
         image_height:
-          type: integer
+          anyOf:
+          - type: integer
+          - type: 'null'
           title: Image Height
         image_bytes:
-          type: integer
+          anyOf:
+          - type: integer
+          - type: 'null'
           title: Image Bytes
         image_sha256:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Image Sha256
         image_url:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Image Url
         document_id:
           anyOf:
@@ -8272,22 +10311,34 @@ components:
           type: string
           title: Created At
         media_type:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Media Type
         image_width:
-          type: integer
+          anyOf:
+          - type: integer
+          - type: 'null'
           title: Image Width
         image_height:
-          type: integer
+          anyOf:
+          - type: integer
+          - type: 'null'
           title: Image Height
         image_bytes:
-          type: integer
+          anyOf:
+          - type: integer
+          - type: 'null'
           title: Image Bytes
         image_sha256:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Image Sha256
         image_url:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Image Url
         strokes_url:
           anyOf:

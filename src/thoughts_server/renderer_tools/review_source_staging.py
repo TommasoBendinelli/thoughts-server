@@ -9,6 +9,7 @@ cells, rather than before arbitrary alignment commands.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -75,6 +76,18 @@ NON_RENDERING.add('Description')
 NON_RENDERING_ARGUMENTS['Description'] = 1
 TEXT_ARGUMENTS.update({'textsuperscript': (1, (0,)), 'textsubscript': (1, (0,)), 'makebox': (1, (0,))})
 NON_RENDERING.update({'boldmath', 'unboldmath', 'enspace', 'specialrule'})
+# Overlays on a figure (link areas, anchors) are boxes drawn over it: \llap{...}, \rlap{...},
+# \clap{...}, \raisebox{dim}[height][depth]{...} and \hyperref[label]{...} print what they hold,
+# so it is scanned as text; \rule[raise]{width}{height} draws a rule, never answer text.
+TEXT_ARGUMENTS.update({'llap': (1, (0,)), 'rlap': (1, (0,)), 'clap': (1, (0,)),
+                       'raisebox': (2, (1,)), 'hyperref': (1, (0,))})
+# Optional [..] arguments a command takes before its n-th argument: {name: {n: at most how many}}.
+INNER_OPTIONAL_ARGUMENTS = {'raisebox': {1: 2}}
+# Commands whose text argument is only text after an optional [..]: \hyperref{url}{category}{name}{text}
+# without one has a URL first, and a marker there would corrupt it.
+TEXT_AFTER_OPTIONAL_ONLY = {'hyperref'}
+NON_RENDERING.add('rule')
+NON_RENDERING_ARGUMENTS['rule'] = 2
 NON_RENDERING_ARGUMENTS['specialrule'] = 3
 BOX_COMMANDS = {'includegraphics': 1, 'ref': 1, 'eqref': 1, 'pageref': 1, 'ldots': 0, 'dots': 0, 'pgfplotslegendfromname': 1, 'cite': 1, 'citep': 1, 'citet': 1, 'termSimulator': 0, 'termSimulators': 0, 'name': 0}
 XSPACE_BOX_COMMANDS = {'termSimulator', 'termSimulators', 'name'}
@@ -95,6 +108,9 @@ GLYPH_OUTPUT_COMMANDS.update(TEXT_SYMBOLS)
 DECLARATIONS = {'def', 'gdef', 'edef', 'xdef', 'newcommand', 'renewcommand',
                 'providecommand', 'DeclareRobustCommand', 'newenvironment', 'renewenvironment'}
 ID = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,511}$')
+# Words of a proposal's text as they are compared with its original: commands, words, other characters.
+DIFF_TOKEN = re.compile(r'\\[A-Za-z@]+|\\.|[^\W_]+|\S')
+
 COMMAND = re.compile(r'\\([a-zA-Z@]+|.)', re.S)
 
 
@@ -179,6 +195,8 @@ class SourceScanner:
         self.offsets = _Utf8Offsets(text)
         self.leaves: list[tuple[int, int]] = []
         self.targets: list[tuple[str, int, int, int]] = []
+        # A pending proposal's original text (its third argument), by key: what its rendered text is compared with.
+        self.proposal_originals: dict[str, tuple[int, int]] = {}
         self.hidden: list[tuple[int, int]] = []
         self.math_ranges: list[tuple[int, int]] = []
         self.render_segments: list[dict] = []
@@ -191,6 +209,8 @@ class SourceScanner:
         self.code_blocks: list[tuple[int, int]] = []
         self.stream_boxes: set[tuple[int, int]] = set()
         self.atomic_text: set[tuple[int, int]] = set()
+        # Unknown commands outside the rendered document text (a proposal's old text…).
+        self.unrendered_commands: set[tuple[int, int]] = set()
         # Literal text (\code{...}, \verb|...|) can spell \begin{document}.
         self.literal_spans: list[tuple[int, int]] = []
         self.word_boxes: set[tuple[int, int]] = set()
@@ -284,8 +304,10 @@ class SourceScanner:
                     at = boundary
                     continue
                 # Optional arguments often contain short titles, positions, or dimensions.
+                before_optional = cursor
                 while (g := group(text, cursor, end, '[', ']')):
                     cursor = g[3]
+                had_optional = cursor != before_optional
                 if name == 'item':
                     if rendered and at > self.document_start and at < self.document_end:
                         self.leaves.append((at, cursor))
@@ -321,6 +343,8 @@ class SourceScanner:
                         a, b = (body[1], body[2]) if body else (cursor, cursor)
                         if rendered and at > self.document_start and at < self.document_end:
                             self.targets.append((key, a, b, at))
+                            if count == 4 and not is_original:
+                                self.proposal_originals[key] = (args[2][1], args[2][2])
                         if body:
                             if count == 4:
                                 self.font_boundaries[body[2]] = args[-1][3]
@@ -401,9 +425,14 @@ class SourceScanner:
                             self.longtable_tokens.append((name, at, cursor))
                     at = cursor
                     continue
-                if name in TEXT_ARGUMENTS:
+                if name in TEXT_ARGUMENTS and (had_optional or name not in TEXT_AFTER_OPTIONAL_ONLY):
                     count, visible = TEXT_ARGUMENTS[name]
                     for n in range(count):
+                        for _ in range(INNER_OPTIONAL_ARGUMENTS.get(name, {}).get(n, 0)):
+                            optional = group(text, cursor, end, '[', ']')
+                            if not optional:
+                                break
+                            cursor = optional[3]
                         g = group(text, cursor, end)
                         if not g:
                             break
@@ -482,6 +511,9 @@ class SourceScanner:
                     # Unknown output is not silently omitted from a text span.
                     if not any(a <= at and cursor <= b for a, b in self.math_ranges):
                         self.uncovered.append((at, cursor, 'opaque command ' + name))
+                        # Only rendered output may become a placed box (review_macro_expansion).
+                        if not (rendered and self.document_start < at < self.document_end):
+                            self.unrendered_commands.add((at, cursor))
                 at = cursor
                 continue
             if c.isspace() or c in '$&^_~[]':
@@ -573,6 +605,27 @@ class SourceScanner:
         closing = self.text.find(closing_token, proposal_end, outer_end)
         return closing if closing >= 0 else None
 
+    def changed_ranges(self, key: str, start: int, end: int) -> list[tuple[int, int]] | None:
+        """The parts of a pending proposal's rendered text [start, end) that differ from its original text,
+        word by word; None for anything that is not a proposal with an original. A pure deletion marks the word
+        next to where text was removed, so a changed proposal always has a changed part."""
+        original = self.proposal_originals.get(key)
+        if original is None:
+            return None
+        old = [m.group() for m in DIFF_TOKEN.finditer(self.text, original[0], original[1])]
+        new = list(DIFF_TOKEN.finditer(self.text, start, end))
+        if not old or not new:
+            return [(start, end)]
+        matcher = difflib.SequenceMatcher(None, old, [m.group() for m in new], autojunk=False)
+        ranges = []
+        for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+            if tag in ('replace', 'insert') and j1 < j2:
+                ranges.append((new[j1].start(), new[j2 - 1].end()))
+            elif tag == 'delete':
+                neighbour = new[min(j1, len(new) - 1)]
+                ranges.append((neighbour.start(), neighbour.end()))
+        return ranges
+
     def markers(self):
         self.leaves.sort()
         markers = []
@@ -615,11 +668,15 @@ class SourceScanner:
                 if not pieces:
                     unresolved.append(key)
                     continue
+                changed = self.changed_ranges(key, start, end)
                 for segment, (a, b, is_math) in enumerate(pieces):
                     self.render_segments.append({'key': key, 'segment': segment,
                                                  'source_start': self.offsets.byte_offset(a),
                                                  'source_end': self.offsets.byte_offset(b),
                                                  'math': is_math, 'atomic_text': (a,b) in self.atomic_text, 'box': (a, b) in self.boxes, 'generated_label': (a, b) in self.items})
+                    if changed is not None:
+                        # Whether this word of a proposal differs from its original: readers highlight only those.
+                        self.render_segments[-1]['changed'] = any(x < b and a < y for x, y in changed)
                     if any(first <= a < b <= last for first, last in conditional_ranges):
                         self.render_segments[-1]['optional_if_unshipped'] = True
                     self.render_segments[-1].update(code_lines.get((a, b), {}))

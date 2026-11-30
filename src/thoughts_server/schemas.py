@@ -22,6 +22,7 @@ EntityType = Literal[
     "pdf_link_override",
     "proposal",
     "proposal_event",
+    "reading_overlay",
     "review_correspondence_review",
     "resolution",
     "review_card",
@@ -110,6 +111,9 @@ class LogicalCommentPayload(BaseModel):
     origin: LogicalCommentOrigin | None
     project: str | None = Field(default=None, min_length=1, max_length=512)
     scope: LogicalCommentScope = Field(default_factory=LogicalCommentScope)
+    # Server-set: who made a comment copied from the other Library of a shared Project,
+    # {"username": ...} (protocol/project-links.md 15). A client's value is ignored.
+    shared_author: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def valid_thread(self) -> LogicalCommentPayload:
@@ -380,7 +384,7 @@ class HtmlAttachmentRef(BaseModel):
         from .html_attachments import is_attachment_path
 
         if not is_attachment_path(value):
-            raise ValueError("html_attachment.path must be a docs-<folder>/…/<file>.html attachment path")
+            raise ValueError("html_attachment.path must be a <folder>/…/<file>.html attachment path of a source folder")
         return value
 
 
@@ -561,10 +565,38 @@ class FeedbackDrawingStroke(BaseModel):
         return value
 
 
+class FeedbackDrawingSnapshot(BaseModel):
+    """The picture an HTML-page drawing is drawn on (document-feedback.md 10.1): the page as the
+    user saw it, uploaded as an object; the strokes' coordinates are normalized to it."""
+
+    model_config = ConfigDict(extra="allow")
+
+    object_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    media_type: Literal["image/png", "image/jpeg"]
+    width: int = Field(ge=1, le=20000, strict=True)
+    height: int = Field(ge=1, le=20000, strict=True)
+
+
+class FeedbackPicture(BaseModel):
+    """A picture added to a comment (document-feedback.md 12): an uploaded object, as a drawing's snapshot."""
+
+    model_config = ConfigDict(extra="allow")
+
+    object_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    media_type: Literal["image/png", "image/jpeg"]
+    width: int = Field(ge=1, le=20000, strict=True)
+    height: int = Field(ge=1, le=20000, strict=True)
+
+
+MAX_FEEDBACK_PICTURES = 8
+
+
 class FeedbackDrawing(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     strokes: list[FeedbackDrawingStroke] = Field(min_length=1, max_length=200)
+    # Only for a drawing in an HTML attachment, which is made on a snapshot of the page.
+    snapshot: FeedbackDrawingSnapshot | None = None
 
 
 class FeedbackTextBox(BaseModel):
@@ -609,6 +641,12 @@ class DocumentFeedbackPayload(BaseModel):
     drawing: FeedbackDrawing | None = None
     # Where the text of a text box is on its page; its text is the comment (document-feedback.md 11).
     text_box: FeedbackTextBox | None = None
+    # Pictures added to the comment, oldest first (document-feedback.md 12); an edit may add or remove them.
+    pictures: list[FeedbackPicture] | None = Field(default=None, max_length=MAX_FEEDBACK_PICTURES)
+    # Starred by the person who gave it: use it for the Mental Model (document-feedback.md 14). On a
+    # comment (kind "other") it is accepted and means nothing: an app that does not know stars keeps
+    # the field when it makes a starred like a comment, and refusing would hold its whole batch.
+    starred: bool | None = Field(default=None, strict=True)
     revision: int = Field(ge=1, strict=True)
     created_at: str = Field(min_length=1, max_length=64)
     updated_at: str = Field(min_length=1, max_length=64)
@@ -619,6 +657,10 @@ class DocumentFeedbackPayload(BaseModel):
     # Feedback made in the HTML edition view is not supported; see protocol/document-feedback.md 8
     # for "html_attachment".
     view: Literal["pdf", "html_attachment"] = "pdf"
+    # Server-set: who made a comment copied from the other Library of a shared Project,
+    # {"username": ...} (protocol/project-links.md 15.5). An app sends back the record it has, so a
+    # client's value, whatever it is, is accepted and ignored: the server keeps the record's own.
+    shared_author: Any = None
 
     @model_validator(mode="before")
     @classmethod
@@ -649,8 +691,13 @@ class DocumentFeedbackPayload(BaseModel):
             raise ValueError("kind goes with polarity neutral, and only with it")
         if (self.kind == "drawing") != (self.drawing is not None):
             raise ValueError("a drawing has strokes, and only a drawing has them")
-        if self.kind == "drawing" and self.view != "pdf":
-            raise ValueError("a drawing is made on the PDF")
+        if self.kind == "drawing":
+            # On the PDF a drawing has no picture; in an HTML attachment it is made on a snapshot of
+            # the page (document-feedback.md 10.1).
+            if self.view == "pdf" and self.drawing.snapshot is not None:
+                raise ValueError("a drawing on the PDF has no snapshot")
+            if self.view == "html_attachment" and self.drawing.snapshot is None:
+                raise ValueError("a drawing in an HTML attachment is made on a snapshot of the page")
         if (self.kind == "text") != (self.text_box is not None):
             raise ValueError("a text box has its place, and only a text box has one")
         if self.kind == "text":
@@ -658,6 +705,10 @@ class DocumentFeedbackPayload(BaseModel):
                 raise ValueError("a text box is made on the PDF")
             if not self.comment.strip():
                 raise ValueError("a text box is its text, so its comment is not empty")
+        if self.pictures and self.kind == "drawing":
+            raise ValueError("a drawing is its strokes; pictures go with a comment")
+        if self.pictures and len({picture.object_sha256 for picture in self.pictures}) != len(self.pictures):
+            raise ValueError("each picture of a comment is a different object")
         if self.resolved_at is not None:
             if self.kind not in ("question", "other"):
                 raise ValueError("only a question or another comment can be resolved")
@@ -667,6 +718,144 @@ class DocumentFeedbackPayload(BaseModel):
 
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 AGENT_CONVERSATION_ID = r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+
+
+class ReadingOverlayQuote(BaseModel):
+    """The marked text of a reading-overlay mark (protocol/reading-overlays.md 1): feedback's quote,
+    with room for a whole section."""
+
+    model_config = ConfigDict(extra="allow")
+
+    exact: str = Field(min_length=1, max_length=20000)
+    prefix: str = Field(default="", max_length=200)
+    suffix: str = Field(default="", max_length=200)
+
+    @field_validator("exact")
+    @classmethod
+    def visible_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("quote.exact must contain visible text")
+        return value
+
+
+class ReadingOverlayPdfAnchor(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    document_id: str = Field(min_length=36, max_length=36)
+    pdf_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    regions: list[FeedbackRegion] = Field(min_length=1, max_length=400)
+
+    @model_validator(mode="after")
+    def canonical_document(self) -> ReadingOverlayPdfAnchor:
+        _uuid4(self.document_id, "anchor.pdf.document_id")
+        return self
+
+
+class ReadingOverlayAnchor(BaseModel):
+    """Document feedback's anchor (RCF 3) with larger limits: one rectangle per line, in reading order."""
+
+    model_config = ConfigDict(extra="allow")
+
+    version: Literal[1]
+    quote: ReadingOverlayQuote
+    pdf: ReadingOverlayPdfAnchor
+
+
+class ReadingOverlayMark(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    mark_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,16}$")
+    kind: Literal["read", "skim", "skip", "note"]
+    comment: str = Field(default="", max_length=2000)
+    anchor: ReadingOverlayAnchor
+
+    @model_validator(mode="after")
+    def note_has_a_comment(self) -> ReadingOverlayMark:
+        if self.kind == "note" and not self.comment.strip():
+            raise ValueError("a note mark is its comment, so its comment is not empty")
+        return self
+
+
+class ReadingOverlayDocument(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    document_id: str = Field(min_length=36, max_length=36)
+    pdf_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    filename: str = Field(min_length=1, max_length=512)
+
+    @model_validator(mode="after")
+    def canonical_document(self) -> ReadingOverlayDocument:
+        _uuid4(self.document_id, "document.document_id")
+        return self
+
+
+class ReadingOverlayAuthor(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    agent: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    label: str = Field(default="", max_length=80)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    conversation_url: str | None = Field(default=None, max_length=4096)
+
+    @model_validator(mode="after")
+    def one_line(self) -> ReadingOverlayAuthor:
+        for field in ("label", "conversation_id"):
+            if _CONTROL_CHARACTERS.search(getattr(self, field) or ""):
+                raise ValueError(f"author.{field} must be a single line without control characters")
+        if self.conversation_url:
+            from .proposal_syntax import valid_conversation_url
+
+            if not valid_conversation_url(self.conversation_url):
+                raise ValueError("author.conversation_url must be https://claude.ai/code/session_… or "
+                                 "codex://threads/<uuid>")
+        return self
+
+
+class ReadingOverlayPayload(BaseModel):
+    """An agent's reading guide over one PDF version of a document (protocol/reading-overlays.md).
+
+    Document feedback's merge rules: last revision wins, delete is sticky. The user deletes a mark
+    by writing the record again without it, and the whole overlay with a tombstone."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: Literal[1]
+    overlay_id: str = Field(min_length=36, max_length=36)
+    title: str = Field(min_length=1, max_length=120)
+    summary: str = Field(default="", max_length=4000)
+    document: ReadingOverlayDocument
+    author: ReadingOverlayAuthor
+    # 1 to 500 while it exists; a deleted record may keep its marks or have none.
+    marks: list[ReadingOverlayMark] = Field(max_length=500)
+    revision: int = Field(ge=1, strict=True)
+    created_at: str = Field(min_length=1, max_length=64)
+    updated_at: str = Field(min_length=1, max_length=64)
+    created_origin_id: str = Field(min_length=1, max_length=128)
+    origin_id: str = Field(min_length=1, max_length=128)
+    deleted: bool = Field(default=False, strict=True)
+    deleted_at: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def consistent(self) -> ReadingOverlayPayload:
+        _uuid4(self.overlay_id, "overlay_id")
+        if not self.title.strip() or _CONTROL_CHARACTERS.search(self.title):
+            raise ValueError("title must be one line of visible text")
+        for field in ("created_at", "updated_at"):
+            _rfc3339(getattr(self, field), field)
+        if self.deleted_at is not None:
+            if not self.deleted:
+                raise ValueError("deleted_at is only allowed on a deleted overlay")
+            _rfc3339(self.deleted_at, "deleted_at")
+        if not self.deleted and not self.marks:
+            raise ValueError("an overlay has 1 to 500 marks; one without marks is written as deleted")
+        identifiers = [mark.mark_id for mark in self.marks]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("mark_id must be unique in the overlay")
+        for mark in self.marks:
+            pdf = mark.anchor.pdf
+            if (pdf.document_id, pdf.pdf_sha256) != (self.document.document_id, self.document.pdf_sha256):
+                raise ValueError(f"mark {mark.mark_id} is placed on another PDF than the overlay's document")
+        return self
 
 
 def agent_conversation_link_id(project_id: str, agent: str, conversation_id: str) -> str:
@@ -969,6 +1158,10 @@ class OperationInput(BaseModel):
             parsed = DocumentFeedbackPayload.model_validate(self.payload)
             if self.collection != "document-feedback" or parsed.feedback_id != self.entity_id:
                 raise ValueError("document feedback identity or collection mismatch")
+        elif self.entity_type == "reading_overlay":
+            parsed = ReadingOverlayPayload.model_validate(self.payload)
+            if self.collection != "reading-overlays" or parsed.overlay_id != self.entity_id:
+                raise ValueError("reading overlay identity or collection mismatch")
         elif self.entity_type == "review_card":
             validate_html_selection(self.payload.get("primary"), "a review card", card=True)
             validate_html_attachment_card(self.payload)
@@ -1945,3 +2138,5 @@ class HealthResponse(BaseModel):
     version: str
     capabilities: list[str] = Field(default_factory=list)
     storage: ServerStorageUsage
+    # GET /v1/ready only: where a person without a login asks for one (protocol/app-sign-in.md 5).
+    access_contact: str | None = None

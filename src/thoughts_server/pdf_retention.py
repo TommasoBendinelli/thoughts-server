@@ -67,6 +67,8 @@ FEEDBACK_PDF_PATHS: dict[str, tuple[tuple[str, ...], ...]] = {
     "review_card_feedback": (("anchor", "pdf", "pdf_sha256"),),
     # Liked/disliked passages of a document: the PDF snapshot that was displayed.
     "document_feedback": (("anchor", "pdf", "pdf_sha256"),),
+    # An agent's reading guide (protocol/reading-overlays.md): the PDF its marks were placed on.
+    "reading_overlay": (("document", "pdf_sha256"),),
     # Comments, replies and notes: the PDF the comment was first made on.
     "logical_comment": (("origin", "pdf_sha256"),),
     # Per-PDF comment placements (and legacy per-PDF comments): the PDF their geometry is on.
@@ -88,7 +90,9 @@ FEEDBACK_HTML_PATHS: dict[str, tuple[tuple[str, ...], ...]] = {
 # while the card exists, so a client can still open the page the card was made on.
 CARD_ATTACHMENT_PATHS: dict[str, tuple[tuple[str, ...], ...]] = {
     "review_card": (("primary", "html_attachment", "sha256"),),
-    "document_feedback": (("anchor", "html_attachment", "sha256"),),
+    "document_feedback": (("anchor", "html_attachment", "sha256"), ("drawing", "snapshot", "object_sha256"),
+                          # Pictures added to a comment (protocol/document-feedback.md 12); "*" is each of a list.
+                          ("pictures", "*", "object_sha256")),
 }
 
 
@@ -98,6 +102,17 @@ def _path_value(payload: object, path: tuple[str, ...]) -> object:
             return None
         payload = payload.get(key)
     return payload
+
+
+def _path_values(payload: object, path: tuple[str, ...]) -> list[object]:
+    """The values at path; a "*" step goes into each item of a list."""
+    if "*" not in path:
+        return [_path_value(payload, path)]
+    star = path.index("*")
+    items = _path_value(payload, path[:star])
+    if not isinstance(items, list):
+        return []
+    return [value for item in items for value in _path_values(item, path[star + 1:])]
 
 
 def _feedback_pdf_ids(session: Session) -> set[str]:
@@ -122,11 +137,28 @@ def _stamped_ids(session: Session, version_path, paths) -> set[str]:
     stamped: set[str] = set()
     rows = session.execute(select(Entity.entity_type, Entity.payload).execution_options(yield_per=500))
     for entity_type, payload in rows:
-        for path in ((version_path,) if version_path else ()) + tuple(paths.get(entity_type, ())):
-            digest = _path_value(payload, path)
-            if isinstance(digest, str) and SHA256.fullmatch(digest):
-                stamped.add(digest)
+        stamped |= _payload_ids(entity_type, payload, version_path, paths)
     return stamped
+
+
+def _payload_ids(entity_type: str, payload: object, version_path, paths) -> set[str]:
+    found: set[str] = set()
+    for path in ((version_path,) if version_path else ()) + tuple(paths.get(entity_type, ())):
+        for digest in _path_values(payload, path):
+            if isinstance(digest, str) and SHA256.fullmatch(digest):
+                found.add(digest)
+    return found
+
+
+def record_object_ids(entity_type: str, payload: object) -> tuple[set[str], set[str], set[str]]:
+    """The objects one record names, which retention keeps while it exists: (PDFs, HTML editions,
+    other objects such as an HTML attachment page or a comment's pictures). The link of a shared
+    Project copies them with the record (protocol/project-links.md 15.3)."""
+    return (
+        _payload_ids(entity_type, payload, REVIEW_VERSION_PATH, FEEDBACK_PDF_PATHS),
+        _payload_ids(entity_type, payload, REVIEW_VERSION_HTML_PATH, FEEDBACK_HTML_PATHS),
+        _payload_ids(entity_type, payload, None, CARD_ATTACHMENT_PATHS),
+    )
 
 
 def _verified_path(store: ObjectStore, record: ObjectRecord) -> Path | None:

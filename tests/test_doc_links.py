@@ -395,3 +395,15 @@ def test_pdf_link_in_a_default_folder_note_resolves_to_its_projects_pdf(tmp_path
     assert annotation["/A"]["/S"] == "/GoToR"
     assert annotation["/A"]["/F"] == "../paper.pdf"
     assert doc_links.CROSS_PROJECT_LINK_ANNOTATION_KEY not in annotation
+
+
+def test_latex_source_links_take_document_start_as_pdf_links_do():
+    # 2026-11-19: a link to a note without a \SourceLabel had no form that worked in LaTeX, so an
+    # agent wrote a web link to the server instead. document-start now opens the note's start.
+    assert doc_links.parse_source_link_uri("manual-sourcelink:tex/source/irt.tex?label=document-start", "docs-owner") == (
+        "docs-owner/tex/source/irt.tex", "document-start")
+    assert doc_links.parse_cross_source_link_uri(
+        "manual-cross-sourcelink:docs-concepts/tex/source/irt.tex?label=document-start") == (
+        "docs-concepts/tex/source/irt.tex", "document-start")
+    assert doc_links.parse_source_link_uri("manual-sourcelink:tex/source/irt.tex?label=result", "docs-owner")[1] == (
+        "source-label:result")

@@ -33,10 +33,18 @@ class OperationConflict(ValueError):
 FEEDBACK_IMMUTABLE_FIELDS = ("card_id", "anchor", "created_at", "created_origin_id", "view", "html_edition_sha256")
 # protocol/document-feedback.md section 3: the same rules without a card or an HTML edition.
 DOCUMENT_FEEDBACK_IMMUTABLE_FIELDS = ("anchor", "created_at", "created_origin_id", "view")
+# protocol/reading-overlays.md sections 1-2: the same merge; the marks change with every revision
+# and document.document_id is checked apart (apply_operation), since its PDF may change.
+READING_OVERLAY_IMMUTABLE_FIELDS = ("author", "created_at", "created_origin_id")
 IMMUTABLE_FIELDS_BY_FEEDBACK_TYPE = {
     "review_card_feedback": FEEDBACK_IMMUTABLE_FIELDS,
     "document_feedback": DOCUMENT_FEEDBACK_IMMUTABLE_FIELDS,
+    "reading_overlay": READING_OVERLAY_IMMUTABLE_FIELDS,
 }
+# Feedback records the link of a shared Project copies, naming who made them in the server-set
+# shared_author (protocol/project-links.md 15.5); logical comments have their own rule below.
+SHARED_AUTHOR_FEEDBACK_TYPES = frozenset({"document_feedback"})
+_ABSENT = object()
 
 
 def _integer_revision(payload: dict, fallback: int) -> int:
@@ -82,7 +90,7 @@ def _same_operation_payload(existing: Operation, incoming: OperationInput, sessi
                              for value in candidates}
     stored_payload = dict(existing.payload)
     incoming_payload = dict(incoming.payload)
-    for field in ("revision", "content_updated_at"):
+    for field in ("revision", "content_updated_at", "shared_author"):
         stored_payload.pop(field, None)
         incoming_payload.pop(field, None)
     if existing.provenance is None and (existing.base_revision or 0) > 0:
@@ -149,7 +157,11 @@ def _validate_logical_comment_operation(
         provenance and provenance.startswith("logical-comment-migration-detach:")
     )
     for immutable in ("comment_id", "thread_root_id", "parent_id", "origin"):
-        document_move = immutable == "origin" and bool(provenance and provenance.startswith("document-move:"))
+        # A document move changes its comments' origin; the link of a shared Project copies that
+        # change to the other Library (protocol/project-links.md 15).
+        document_move = immutable == "origin" and bool(
+            provenance and provenance.startswith(("document-move:", "project-link:"))
+        )
         if not identity_migration and not document_move and payload.get(immutable) != existing.payload.get(immutable):
             raise OperationConflict(f"logical comment {immutable} is immutable")
     # Scope is a server-owned placement mirror. A client may have an older
@@ -371,6 +383,7 @@ def apply_operation(
         "pdf_link_override": ("override_id",),
         "proposal": ("proposal_id",),
         "proposal_event": ("event_id",),
+        "reading_overlay": ("overlay_id",),
         "review_correspondence_review": ("review_key",),
         "resolution": ("id", "annotation_id", "comment_key"),
         "review_card": ("card_id",),
@@ -412,7 +425,11 @@ def apply_operation(
             logical = session.get(Entity, ("logical_comment", "comments", incoming.entity_id))
             if logical is not None and logical.deleted:
                 owner = logical
-        if deletion_blocks_restore(session, owner):
+        # The link of a shared Project restores a comment its member's Library retired with the
+        # Project when the Project is shared with them again (protocol/project-links.md 15).
+        relinked = (incoming.entity_type == "logical_comment"
+                    and (provenance or "").startswith("project-link:"))
+        if not relinked and deletion_blocks_restore(session, owner):
             if incoming.entity_type != "pdf_link_override":
                 raise OperationConflict("The owning document was deleted; restore the document before restoring this item")
             # A link override edited offline after its PDF was deleted loses to the
@@ -473,6 +490,13 @@ def apply_operation(
                 entity_payload.pop("linking", None)
         if previous_payload.get("source_authority") == "client-v1":
             entity_payload["source_authority"] = "client-v1"
+        # Who made a comment copied from the other Library of a shared Project is the link's to
+        # say (protocol/project-links.md 15): every other write keeps what the record has.
+        if not (provenance or "").startswith("project-link:"):
+            if "shared_author" in previous_payload:
+                entity_payload["shared_author"] = previous_payload["shared_author"]
+            else:
+                entity_payload.pop("shared_author", None)
         if object_store is not None:
             from .source_comment_lifecycle import canonical_source_comment
             entity_payload = canonical_source_comment(session, object_store, entity_payload)
@@ -491,6 +515,13 @@ def apply_operation(
     if rebased_link is not None:
         entity_payload = rebased_link
         proposed_revision = entity.revision + 1
+    if incoming.entity_type == "reading_overlay" and entity is not None:
+        # An overlay stays on its document (protocol/reading-overlays.md 1); its marks would
+        # otherwise describe another document's PDF.
+        stored_document = (entity.payload.get("document") or {}).get("document_id")
+        if (incoming.payload.get("document") or {}).get("document_id") != stored_document:
+            raise OperationConflict(
+                "a reading overlay stays on its document: document.document_id cannot change")
     feedback_kept_fields = False
     immutable_fields = IMMUTABLE_FIELDS_BY_FEEDBACK_TYPE.get(incoming.entity_type)
     if immutable_fields is not None and entity is not None:
@@ -500,6 +531,17 @@ def apply_operation(
         fixed = {key: entity.payload[key] for key in immutable_fields if key in entity.payload}
         if any(incoming.payload.get(key) != value for key, value in fixed.items()):
             entity_payload = {**incoming.payload, **fixed}
+            feedback_kept_fields = True
+    linked_write = (provenance or "").startswith("project-link:")
+    if incoming.entity_type in SHARED_AUTHOR_FEEDBACK_TYPES and not linked_write:
+        # Who made a comment copied from the other Library of a shared Project is the link's to say
+        # (protocol/project-links.md 15.4, 15.5): every other write keeps what the record has. The
+        # operation keeps the submission, so a retry stays a duplicate.
+        stored_record = entity.payload if entity is not None else {}
+        if entity_payload.get("shared_author", _ABSENT) != stored_record.get("shared_author", _ABSENT):
+            entity_payload = {key: value for key, value in entity_payload.items() if key != "shared_author"}
+            if "shared_author" in stored_record:
+                entity_payload["shared_author"] = stored_record["shared_author"]
             feedback_kept_fields = True
     outcome = "applied"
     should_apply = entity is None
@@ -588,11 +630,13 @@ def apply_operation(
         ):
             publication = session.get(Publication, f"{incoming.collection}.pdf")
             logical = session.get(Entity, ("logical_comment", "comments", incoming.entity_id))
-            from .logical_comments import is_anchor_removed
+            from .logical_comments import is_anchor_removed, is_shared_copy
             # A legacy placement push must not re-anchor a removed marker from
-            # PDF geometry; restoring it is a source edit.
+            # PDF geometry; restoring it is a source edit. A shared Project's copy
+            # is anchored in the Library where it was made.
             if (publication is not None and publication.project.strip()
-                    and not (logical is not None and is_anchor_removed(logical.payload.get("scope")))):
+                    and not (logical is not None and (is_anchor_removed(logical.payload.get("scope"))
+                                                      or is_shared_copy(logical.payload)))):
                 anchor_job = AnnotationAnchorJob(
                     id=str(uuid.uuid4()),
                     annotation_id=incoming.entity_id,

@@ -122,12 +122,27 @@ fi
 if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_database WHERE datname='thoughts'" | grep -q 1; then
   runuser -u postgres -- createdb --owner=thoughts thoughts
 fi
+# The people who join by accepting an invitation get a schema each in this database, which the
+# server makes itself, without an administrator or a restart (account_libraries.py,
+# protocol/project-links.md 14.4). The server's account owns it, so it needs no right to create
+# databases; nobody else may connect.
+if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_database WHERE datname='thoughts_accounts'" | grep -q 1; then
+  runuser -u postgres -- createdb --owner=thoughts thoughts_accounts
+  runuser -u postgres -- psql -qc "REVOKE CONNECT ON DATABASE thoughts_accounts FROM PUBLIC"
+fi
+# Their files (and the Libraries create-library.sh adds) live here; the services may write it.
+install -d -o thoughts -g thoughts -m 0700 /srv/thoughts/libraries
+command -v restorecon >/dev/null && restorecon -R /srv/thoughts/libraries || true
 
 deployment_stamp=$(date -u +%Y%m%dT%H%M%SZ)
 database_backup="/srv/thoughts/backups/pre-deploy-${deployment_stamp}.dump"
 runuser -u postgres -- pg_dump --format=custom thoughts >"${database_backup}"
 chown thoughts:thoughts "${database_backup}"
 chmod 0600 "${database_backup}"
+accounts_backup="/srv/thoughts/backups/pre-deploy-${deployment_stamp}-accounts.dump"
+runuser -u postgres -- pg_dump --format=custom thoughts_accounts >"${accounts_backup}"
+chown thoughts:thoughts "${accounts_backup}"
+chmod 0600 "${accounts_backup}"
 if [[ -f /srv/thoughts/app/pyproject.toml ]]; then
   application_backup="/srv/thoughts/backups/pre-deploy-app-${deployment_stamp}.tar.gz"
   tar --create --gzip --file="${application_backup}" --directory=/srv/thoughts/app .
@@ -229,6 +244,16 @@ if grep -q '^THOUGHTS_RENDERER_BACKEND=' /etc/thoughts/server.env; then
 else
   printf '%s\n' 'THOUGHTS_RENDERER_BACKEND=native' >>/etc/thoughts/server.env
 fi
+# Libraries for invited people (account_libraries.py): their database, the server's own registry
+# of them, and the migrations a new one gets.
+for setting in \
+    'THOUGHTS_ACCOUNTS_DATABASE_URL=postgresql+psycopg:///thoughts_accounts' \
+    'THOUGHTS_ACCOUNT_LIBRARIES_FILE=/srv/thoughts/libraries/accounts.json' \
+    'THOUGHTS_ALEMBIC_CONFIG=/srv/thoughts/app/alembic.ini'; do
+  if ! grep -q "^${setting%%=*}=" /etc/thoughts/server.env; then
+    printf '%s\n' "${setting}" >>/etc/thoughts/server.env
+  fi
+done
 if grep -q '^THOUGHTS_COMMENT_SYNC_BIN=' /etc/thoughts/server.env; then
   sed -i 's#^THOUGHTS_COMMENT_SYNC_BIN=.*#THOUGHTS_COMMENT_SYNC_BIN=/srv/thoughts/bin/thoughts-comment-sync#' /etc/thoughts/server.env
 else

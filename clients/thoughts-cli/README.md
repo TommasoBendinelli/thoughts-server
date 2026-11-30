@@ -15,7 +15,8 @@ selection and moves a card on an imported PDF into a note (`create-review-card`,
 `move-review-card`, below), marking the passage in the source as the desktop does, and has the
 server merge review cards into one (`merge-review-cards`, below). A move onto a pending proposal's
 proposed text waits for the proposal: the server makes it when the user accepts it
-(`pending-card-moves`, below).
+(`pending-card-moves`, below). It lays an agent's reading guide over a Library PDF, which the
+server places (`add-reading-overlay`, below).
 
 Pure standard library, Python 3.11 or later; runs with the system `python3`, no install needed.
 
@@ -26,6 +27,7 @@ Pure standard library, Python 3.11 or later; runs with the system `python3`, no 
 | `thoughts_cli/proposal_syntax.py`, `markdown_proposals.py` | the server's proposal parsers, copied unchanged (a test keeps them identical to `src/thoughts_server/`) |
 | `thoughts_cli/client.py` | read, check, author, publish; the request records; create-document |
 | `thoughts_cli/documents.py` | create-document's request checks and its Project lookups in the catalogue |
+| `thoughts_cli/existing_documents.py` | add-document's request checks and the file's folder in the Project's manifest |
 | `thoughts_cli/build_inputs.py` | a note's PDF build inputs as the desktop declares them (publish-build-inputs) |
 | `thoughts_cli/review_cards.py` | create-review-card and move-review-card: the desktop's request checks and the card records |
 | `thoughts_cli/review_kinds.py` | knowledge and project cards: a copy of the server's fold (protocol/review-card-kinds.md) |
@@ -34,6 +36,7 @@ Pure standard library, Python 3.11 or later; runs with the system `python3`, no 
 | `thoughts_cli/card_merges.py` | merge-review-cards: the desktop's request checks; the server merges (`POST /v1/review-card-merges`) |
 | `thoughts_cli/card_passage_moves.py` | move-card-passage (move-review-card with `start_line == end_line`): a card linked to source markers moves with its marked passage, as the two linked proposals of `shell/proposalauthoring.cpp` authorCardMove |
 | `thoughts_cli/card_pending_moves.py` | a move onto a pending proposal (`POST /v1/review-card-pending-moves`), pending-card-moves, cancel-pending-card-move |
+| `thoughts_cli/reading_overlays.py` | add-reading-overlay, reading-overlays, remove-reading-overlay (`/v1/reading-overlays`) |
 | `thoughts_cli/api.py` | the public endpoints (`urllib`) |
 | `thoughts_cli/state.py` | `requests.json`, the request records |
 | `thoughts_cli/cli.py` | the command line |
@@ -60,6 +63,7 @@ thoughts-cli create-proposal < request.json                            # one add
 thoughts-cli create-proposals < batch.json                             # several, against one source version
 thoughts-cli revise-proposal < revise.json                             # new text and explanation of a pending one
 thoughts-cli create-document < document.json                           # a new note in a Library Project
+thoughts-cli add-document --project ETH --source PATH --request-id UUID # an existing file becomes a document
 thoughts-cli publish-build-inputs --document-id ID --publish --request-id UUID  # inputs of a note made earlier
 thoughts-cli create-review-card < card.json                            # a card whose answer is a source passage
 thoughts-cli move-review-card < move.json                              # a card on an imported PDF into a note;
@@ -69,6 +73,9 @@ thoughts-cli pending-card-moves --card-id UUID                         # card mo
 thoughts-cli cancel-pending-card-move --pending-move-id UUID           # the card stays where it is
 thoughts-cli move-pdf --pdf KEY --project NAME --request-id UUID       # an imported PDF to another Project
 thoughts-cli build-status --document NAME                              # why a PDF fails, which proposal to blame
+thoughts-cli add-reading-overlay --pdf KEY --title T --marks marks.json  # a reading guide over a Library PDF
+thoughts-cli reading-overlays --pdf KEY                                # its overlays, newest first
+thoughts-cli remove-reading-overlay OVERLAY_ID                         # delete one (a tombstone)
 ```
 
 - `create-proposal`: `source`, `expected_source_sha256`, `start_line`, `end_line` (one-based,
@@ -310,6 +317,43 @@ a recorded publication or action unchanged (the server answers what it already a
 publication record or Library receipt), so a document is never created twice. The same
 `request_id` with other arguments is `request_conflict`.
 
+## Adding an existing file
+
+`add-document` makes an existing Markdown or LaTeX file of one of a Project's folders (its
+default folder or a connected `docs-*` folder) one of its documents, as ticking it in the
+desktop's Manage documents does. It never writes the file. Request:
+
+```json
+{"project": "Lab", "source": "docs-2025-alex-d15b71/markdown/source/weekly/2026.11.26 Update.md",
+ "name": "Research update", "request_id": "…", "conversation_id": "…"}
+```
+
+`project` is the Project's id or exact name, `source` the file's path in the Library (as
+list_documents and read-source give it); `name` (its title) and `conversation_id` are optional.
+
+1. The file must be a current source on the server (else `unknown_source`: a file written on a
+   computer arrives with that computer's next Sync) in one of the Project's folders (else
+   `not_in_project`, naming them); a `.tex` must have `\documentclass` and `\begin{document}`.
+2. Its PDF's build inputs are composed first (below). A connected folder needs at least one
+   other PDF of the folder with a snapshot (only the Mac knows which of its files are inputs);
+   without one nothing is changed (`unsupported_document`: tick it on the Mac).
+3. A file the manifest does not declare: `include_source` with `source_file` and
+   `new_document_id` (the identity in the Project's `removed_identities` when it was removed
+   before, as the desktop reuses it). The server decides; its refusal comes back as
+   `document_refused` with its words, e.g. "Choose a complete LaTeX document with a document
+   class" or "This document is excluded by the folder's .ThoughtIgnore", and nothing is changed.
+   A declared but unpublished document (an unticked row of Manage documents): the build inputs,
+   then `set_document_published` true.
+4. The snapshot is registered; then `rename_document` when `name` differs; then a render check.
+
+Result: `state` `document_added`, `already_a_document` (published already; nothing sent) or
+`document_renamed`, with `document_id`, `project_id`, `project`, `project_revision`, `source`,
+`folder`, `format`, `name`, `filename` (its PDF), `published`, `build_inputs`, `render_check`
+and `warnings`. The PDF of a connected folder's Markdown file is named as the desktop names it
+(`document_` + the first 20 hex digits of the SHA-256 of its path below `markdown/source`, else
+of `folder:<path>`). Retries work as for create-document; a refusal keeps no record, so the same
+request succeeds once its cause is gone.
+
 ## Build inputs
 
 Fedora builds a PDF only from a build-input snapshot (`POST /v1/build-input-snapshots`, schema 3;
@@ -326,9 +370,9 @@ stylesheet dependencies, `tex/assets`, `tex/generated`, LaTeX folder assets, as 
 build directories and sensitive files, with `discovery_policy` `source-closure-v2`. Without the
 folder on disk the client composes the same snapshot from what Fedora holds:
 
-- the Project's selected imported PDFs of the folder from its manifest (path
-  `<folder>/<source>`, SHA-256 from `rendering`, size from `HEAD /v1/objects/<sha256>`,
-  `application/pdf`), exactly as the desktop;
+- the Project's selected imported PDFs from its manifest (path `<default folder>/<source>`,
+  also for a connected folder's document, SHA-256 from `rendering`, size from
+  `HEAD /v1/objects/<sha256>`, `application/pdf`), exactly as the desktop;
 - every other input as the Mac last published it: the union of the latest snapshots of the
   folder's other selected PDFs (the server declares the same union for a moved document);
 - never a canonical source (`GET /v1/sources`), nor what the folder's `.ThoughtIgnore` (or its
@@ -377,6 +421,15 @@ page needs `replace: true` (`html_page_exists`). The answer has `path`, `link` a
 Markdown forms of the link, and warns when the page loads resources from the network, which the
 viewer blocks.
 
+`add-live-page` `{folder, name, url, title, replace?, request_id}` registers a live page
+(`protocol/html-live-pages.md`): it saves, through `add-html-page`, the stub that names `url` (an
+absolute `http` or `https` address of at most 2048 characters, no user name or password), and readers
+load that address after asking once per origin, so the page stays current. With `replace: true` it
+turns an embedded page of that name into a live one. The answer is `add-html-page`'s with `state:
+"live_page_saved"`, `live_url` and `title`, and warns (`local_address`) when the address reaches only
+one machine or network, such as `localhost`. Never put a secret in the address: every device receives
+it.
+
 Proposal commands refuse (`invalid_link`, `links[]`) a `thoughts-html:` link the replacement adds to a
 page the note's own folder does not have (`html_page_not_found`, `html_page_other_folder` with a
 `suggestion` when its folder has a page of that name). Links already in the source are not checked;
@@ -395,7 +448,7 @@ the mistakes that stopped the user's PDF build until someone found them in a bui
 | `review_card_latex_unsupported` | `\hyperref[...]{...}` inside a review card's masked answer | `suggestion`: `\hyperlink{label}{text}` and a `\hypertarget{label}{}` |
 | `unsupported_character` | Markdown: emoji (the renderer crashed on its colour emoji font) | `issues[]` with the characters |
 | `markdown_math_lt` | Markdown: a literal `<` in math ("not well-formed (invalid token)") | `issues[].suggestion`: the math with `\lt` / `\le` |
-| `invalid_link` | a `\PdfLink`, `\CrossPdfLink` or Markdown PDF link the build would leave inactive: a PDF no Project selects (`pdf_not_in_library`, with the closest Library filename), a key with `.pdf` or a folder (`invalid_pdf_key`), an invalid anchor | `links[].suggestion` |
+| `invalid_link` | a `\PdfLink`, `\CrossPdfLink` or Markdown PDF link the build would leave inactive: a PDF no Project selects (`pdf_not_in_library`, with the closest Library filename), a key with `.pdf` or a folder (`invalid_pdf_key`), an invalid anchor, an anchor the PDF does not have (`pdf_anchor_not_found`, with the closest names; server capability `pdf_link_named_destinations_v1`) | `links[].suggestion` |
 
 Repaired instead, with a warning:
 
@@ -412,8 +465,12 @@ Repaired instead, with a warning:
   file. A selection that cuts a group of a balanced file is refused with the smallest balanced
   range (`suggested_start_line`, `suggested_end_line`).
 
-Named anchors (`doc-anchor:`) are not checked; a missing one leaves only that link inactive and
-shows in `build-status`. Lines and links the proposal keeps from the original are not checked.
+An anchor other than `document-start` (a `doc-anchor:` name, `page.N`, or a named destination of the
+PDF such as `equation.1`, `figure.caption.3`, `subsection.2.1`, `appendix.A`, `section*.10`:
+thoughts-server `protocol/pdf-links.md`) is checked against the PDF's anchors, `GET /v1/pdf-anchors`,
+when the server has `pdf_link_named_destinations_v1`; on an older server, or when the listing cannot
+be read, a missing one leaves only that link inactive and shows in `build-status`. Lines and links
+the proposal keeps from the original are not checked.
 
 ## Build status and moving PDFs
 
@@ -430,6 +487,28 @@ name) to another Project with its review cards (the Library-project action `move
 again with fresh revisions when a Project changed meanwhile; a retry with the same request_id is
 answered from its record). Links need no edit; the answer lists the sources that name the PDF
 (`linking_sources`).
+
+## Reading overlays
+
+An agent's reading guide over a Library PDF (thoughts-server `protocol/reading-overlays.md`,
+capability `reading_overlays_v1`): marks `read`, `skim`, `skip` or `note`, each with a `comment`,
+which the server places on the PDF by `quote` (optional `page`), `from_quote` + `to_quote`
+(optional `page`) or `anchor` (optional `to_quote`) and keeps apart from the user's own feedback.
+
+- `add-reading-overlay` `{pdf, title, marks, summary?, replace_overlay_id?, agent?, label?,
+  conversation_id?, conversation_url?, request_id?}` (or `author` as one object): `pdf` is the
+  Library filename (`.pdf` optional) or the document id; `--marks FILE` (or `-` for stdin) holds the
+  marks as a JSON array or `{"marks": [...]}`; `--replace OVERLAY_ID` rewrites an earlier overlay of
+  the PDF. `agent` defaults to `claude`. The result is the server's answer (`overlay`, `placed`,
+  `not_placed`, `open_url`) with `state` `added`, `replaced` or `replayed` and the `request_id`: the
+  server keeps it for 24 h, so a retry with the identical request answers the first result (a
+  request without one gets a new one). A refusal keeps the server's `error_code`
+  (`no_marks_placed` with `not_placed`, `invalid_reading_overlay` with `field`, `not_found`,
+  `request_id_reused`, `overlay_document_mismatch`, `overlay_deleted`, `overlay_too_large`, ...).
+- `reading-overlays` `{pdf, include_deleted?}` (reads only): the PDF's overlays, newest first, each
+  with `snapshot` and its marks' `page` and `quote`.
+- `remove-reading-overlay` `{overlay_id}` (or the id as the argument): a tombstone; `state`
+  `deleted` or `already_deleted`.
 
 ## Configuration
 
@@ -547,5 +626,6 @@ Never use the Mac's or the phone's token: they keep local sequence counters.
 ```sh
 python -m pytest clients/thoughts-cli/tests              # pure authoring + client (create-document, build inputs) against an in-memory server
 python -m pytest tests/test_thoughts_cli.py              # client against this server's API, in-process
+python -m pytest tests/test_thoughts_cli_reading_overlays.py  # reading overlays against the real server
 tests/integration/thoughts_cli_test_env.py               # the isolated Fedora test environment (see its docstring)
 ```

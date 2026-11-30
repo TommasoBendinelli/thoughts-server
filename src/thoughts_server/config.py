@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,6 +19,19 @@ DEFAULT_FCM_CREDENTIALS_FILE = Path("/etc/thoughts/fcm-service-account.json")
 DEFAULT_FCM_ENDPOINT = "https://fcm.googleapis.com"
 # Bearer tokens are the only credential on a publicly reachable server.
 MINIMUM_TOKEN_LENGTH = 32
+
+
+# One plain address: no display name, no spaces, no characters a mailto: link or a header would read
+# as structure.
+_ACCESS_CONTACT = re.compile(r"^[^\s@<>()\[\]\\,;:\"?&#%/]+@[^\s@<>()\[\]\\,;:\"?&#%/]+\.[^\s@<>()\[\]\\,;:\"?&#%/.]+$")
+
+
+def normalize_access_contact(value: str | None) -> str | None:
+    """The email address people ask for a login at, or None when unset or not a plain address."""
+    address = (value or "").strip()
+    if not address or len(address) > 254 or not address.isascii() or not _ACCESS_CONTACT.fullmatch(address):
+        return None
+    return address
 
 
 def _path(name: str, default: str) -> Path:
@@ -51,6 +65,9 @@ class Settings:
     # protocol/agent-proposals.md 10.7.1: off at the first deploy (compatible mode).
     proposal_decisions_strict: bool = False
     public_base_url: str = DEFAULT_PUBLIC_BASE_URL
+    # Whether THOUGHTS_PUBLIC_BASE_URL was set. Invite links (protocol/app-sign-in.md) use the
+    # request's own scheme and host when it was not, rather than the built-in default.
+    public_base_url_configured: bool = False
     auth_failure_limit: int = 10
     auth_failure_window_seconds: int = 300
     auth_lockout_seconds: int = 900
@@ -110,6 +127,29 @@ class Settings:
     fcm_credentials_file: Path | None = None
     # The origin FCM messages are sent to (the OAuth token URL comes from the credentials file).
     fcm_endpoint: str = DEFAULT_FCM_ENDPOINT
+    # Where a person without a login asks for one (protocol/app-sign-in.md 5): an email address
+    # that GET /v1/ready names, so sign-in screens offer "Request access". None: they say to ask
+    # the person who runs the server. THOUGHTS_ACCESS_CONTACT; an invalid value is ignored.
+    access_contact: str | None = None
+    # Problem reports (protocol/problem-reports.md): one folder for the whole server, whichever Library
+    # sends; read by the devices of problem_reports_library (the default Library unless set).
+    # THOUGHTS_PROBLEM_REPORTS_ROOT, THOUGHTS_PROBLEM_REPORTS_LIBRARY, THOUGHTS_PROBLEM_REPORTS_QUOTA_BYTES.
+    problem_reports_root: Path | None = None
+    problem_reports_library: str | None = None
+    problem_reports_quota_bytes: int = 2 * 1024 * 1024 * 1024
+    # Android app updates (protocol/app-updates.md): each Library's own channel of APKs that its devices
+    # upload and download. None: <state_root>/app-updates. A Library from the registry always keeps its
+    # channel in its own state folder (libraries.derive_settings). THOUGHTS_APP_UPDATES_ROOT (the default
+    # Library's), THOUGHTS_APP_UPDATES_MAX_BYTES (the largest APK, for every Library).
+    app_updates_root: Path | None = None
+    app_updates_max_bytes: int = 300 * 1024 * 1024
+    # Server agents (protocol/server-agents.md): agent sessions on this server with each person's own
+    # Anthropic API key. THOUGHTS_SERVER_AGENTS=false turns them off (no capability, no sessions).
+    server_agents_enabled: bool = True
+    # The secret that seals the stored API keys (32 random bytes). None: each Library's own file
+    # <state_root>/server-agents/secret.key, made 0600 on first use. THOUGHTS_SERVER_AGENTS_SECRET_FILE
+    # names one file for every Library instead (the Library's ID is bound into each sealed key).
+    server_agents_secret_file: Path | None = None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -189,6 +229,16 @@ class Settings:
             public_base_url=normalize_public_base_url(
                 os.environ.get("THOUGHTS_PUBLIC_BASE_URL", DEFAULT_PUBLIC_BASE_URL)
             ),
+            public_base_url_configured=bool(os.environ.get("THOUGHTS_PUBLIC_BASE_URL", "").strip()),
+            access_contact=normalize_access_contact(os.environ.get("THOUGHTS_ACCESS_CONTACT")),
+            problem_reports_root=_path("THOUGHTS_PROBLEM_REPORTS_ROOT", str(state_root / "problem-reports")),
+            # The default Library reads them unless another is named (Libraries derived from these
+            # settings keep the value, so only that one Library's devices read).
+            problem_reports_library=os.environ.get("THOUGHTS_PROBLEM_REPORTS_LIBRARY", "").strip()
+            or os.environ.get("THOUGHTS_DEFAULT_LIBRARY_ID", "default").strip() or "default",
+            problem_reports_quota_bytes=_non_negative_int("THOUGHTS_PROBLEM_REPORTS_QUOTA_BYTES", 2 * 1024 * 1024 * 1024),
+            app_updates_root=_path("THOUGHTS_APP_UPDATES_ROOT", str(state_root / "app-updates")),
+            app_updates_max_bytes=_positive_int("THOUGHTS_APP_UPDATES_MAX_BYTES", 300 * 1024 * 1024),
             auth_failure_limit=int(os.environ.get("THOUGHTS_AUTH_FAILURE_LIMIT", "10")),
             auth_failure_window_seconds=_positive_int("THOUGHTS_AUTH_FAILURE_WINDOW_SECONDS", 300),
             auth_lockout_seconds=_positive_int("THOUGHTS_AUTH_LOCKOUT_SECONDS", 900),
@@ -220,6 +270,13 @@ class Settings:
             fcm_credentials_file=fcm_credentials_file_from_env(),
             fcm_endpoint=(
                 os.environ.get("THOUGHTS_FCM_ENDPOINT", "").strip().rstrip("/") or DEFAULT_FCM_ENDPOINT
+            ),
+            server_agents_enabled=os.environ.get("THOUGHTS_SERVER_AGENTS", "true").strip().lower()
+            not in {"0", "false", "no"},
+            server_agents_secret_file=(
+                Path(secret_value).expanduser().resolve()
+                if (secret_value := os.environ.get("THOUGHTS_SERVER_AGENTS_SECRET_FILE", "").strip())
+                else None
             ),
         )
 

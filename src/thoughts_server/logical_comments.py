@@ -45,6 +45,11 @@ def is_anchor_removed(scope: Any) -> bool:
             and scope.get("reason") == ANCHOR_REMOVED_REASON)
 
 
+def is_shared_copy(payload: Any) -> bool:
+    """A comment copied from the other Library of a shared Project (protocol/project-links.md 15)."""
+    return isinstance(payload, dict) and isinstance(payload.get("shared_author"), dict)
+
+
 def _timestamp() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -430,8 +435,15 @@ def project_logical_comment_to_origin(
     incoming: OperationInput,
     logical: Entity,
     object_store: ObjectStore | None = None,
+    *,
+    anchor: bool = True,
 ) -> str | None:
-    """Project a logical comment without letting placement own logical state."""
+    """Project a logical comment without letting placement own logical state.
+
+    ``anchor=False`` projects without queueing the annotation anchor job: a comment copied
+    from the other Library of a shared Project gets its source marker with the sources, from
+    the Library where it was made (protocol/project-links.md 15).
+    """
 
     from .operations import apply_operation
 
@@ -513,6 +525,11 @@ def project_logical_comment_to_origin(
                 "logical_revision": logical.revision,
             }
         )
+        # Who made a comment copied from the other Library of a shared Project.
+        if isinstance(payload.get("shared_author"), dict):
+            annotation["shared_author"] = payload["shared_author"]
+        else:
+            annotation.pop("shared_author", None)
         parent_id = payload.get("parent_id")
         if isinstance(parent_id, str) and parent_id:
             annotation["in_reply_to"] = parent_id
@@ -541,13 +558,15 @@ def project_logical_comment_to_origin(
             operation,
             provenance=f"logical-comment-projection:{incoming.operation_id}",
         )
-        if result.outcome != "applied" or parent_id:
+        if result.outcome != "applied" or parent_id or not anchor:
             continue
         publication = session.get(Publication, f"{collection}.pdf")
         # The PDF-geometry anchor helper would re-insert a removed marker, an
         # automatic Restore nobody asked for; only a source edit restores it.
+        # A copy from the other Library of a shared Project (shared_author) is
+        # anchored where it was made; its marker arrives with the sources.
         if (publication is None or not publication.project.strip() or payload.get("source_authority") == "client-v1"
-                or is_anchor_removed(payload.get("scope"))):
+                or is_anchor_removed(payload.get("scope")) or is_shared_copy(payload)):
             continue
         job = AnnotationAnchorJob(
             id=str(uuid.uuid4()),

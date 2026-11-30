@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
-"""A docs folder's interactive HTML pages: add-html-page and the check of ``thoughts-html:`` links.
+"""A source folder's interactive HTML pages: add-html-page and the check of ``thoughts-html:`` links.
 
-A page is one self-contained UTF-8 ``.html`` file at ``docs-<folder>/tex/support/html/<name>.html``
+A page is one self-contained UTF-8 ``.html`` file at ``<folder>/tex/support/html/<name>.html``, the
+folder a connected ``docs-*`` folder or a Project's default folder (``.thoughts/projects/<id>/default``)
 (the server's protocol/html-pages.md). add-html-page uploads its bytes (POST /v1/objects) and
 adds or replaces it in the folder's page list (POST /v1/html-pages), naming the page it replaces
 so a page another device changed meanwhile is never overwritten unseen. Every device then
 receives it with the folder: the Mac installs it into the folder, and the next PDF build of each
 of the folder's notes carries it, so a note's ``\\href{thoughts-html:<path>}{...}`` (Markdown
 ``[...](thoughts-html:<path>)``) opens it in the sandboxed viewer.
+
+add-live-page registers a *live* page (the server's protocol/html-live-pages.md): the page's HTML
+is a small stub naming an address (html_live_pages.stub), and readers load that address instead,
+so a page that changes (training curves, a local tool) stays current. It is saved through
+add-html-page, so it is a page like any other: same path, link, list and replace rules.
 
 Proposal commands refuse a ``thoughts-html:`` link their replacement introduces to a page the
 note's folder does not have (error_code invalid_link), as the desktop's thoughtsctl refuses
@@ -18,15 +24,18 @@ build inputs carry it (a page the Mac has not listed yet).
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
+from . import html_live_pages
 from .api import ApiError, ServerApi
-from .authoring import CONNECTED_FOLDER, AuthoringRefused, _valid_uuid
+from .authoring import AuthoringRefused, _valid_uuid, is_owner, owner_of
 
 ADD_HTML_PAGE = "add-html-page"
+ADD_LIVE_PAGE = "add-live-page"
 PAGE_DIRECTORY = "tex/support/html"
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,122}\.html$")
 MAX_PAGE_BYTES = 20 * 1024 * 1024
@@ -36,6 +45,7 @@ LINK = re.compile(r"thoughts-html:([^\s{}()<>\[\]\"'\\]+)")
 EXTERNAL = re.compile(r"<(?:script|link|img|iframe|audio|video|source|embed|object)\b[^>]*?\b(?:src|href|data)\s*=\s*"
                       r"[\"']?\s*(?:https?:)?//([^\s\"'>/]+)", re.IGNORECASE)
 ADD_FIELDS = {"folder", "name", "html", "replace", "request_id"}
+LIVE_FIELDS = {"folder", "name", "url", "title", "replace", "request_id"}
 
 
 def page_path(folder: str, name: str) -> str:
@@ -43,10 +53,12 @@ def page_path(folder: str, name: str) -> str:
 
 
 def is_page_path(path: str, folder: str | None = None) -> bool:
-    owner, _, rest = path.partition("/")
-    directory, _, name = rest.rpartition("/")
-    return (CONNECTED_FOLDER.fullmatch(owner) is not None and directory == PAGE_DIRECTORY
-            and NAME.fullmatch(name) is not None and (folder is None or owner == folder))
+    owner = owner_of(path)
+    if owner is None:
+        return False
+    directory, _, name = path[len(owner) + 1:].rpartition("/")
+    return (directory == PAGE_DIRECTORY and NAME.fullmatch(name) is not None
+            and (folder is None or owner == folder))
 
 
 def link(path: str) -> str:
@@ -91,8 +103,10 @@ def validate(request: Any) -> PageRequest:
                                                   "optionally replace.")
     folder, name, html = request["folder"], request["name"], request["html"]
     replace = request.get("replace", False)
-    if not isinstance(folder, str) or not CONNECTED_FOLDER.fullmatch(folder):
-        raise AuthoringRefused("invalid_request", "folder is a docs-* source folder, e.g. docs-concepts-a6fe5d.")
+    if not is_owner(folder):
+        raise AuthoringRefused("invalid_request", "folder is a source folder: a docs-* folder (e.g. "
+                                                  "docs-concepts-a6fe5d) or a Project's default folder "
+                                                  "(.thoughts/projects/<id>/default).")
     if isinstance(name, str) and not name.endswith(".html"):
         name += ".html"
     if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -158,6 +172,52 @@ def add_page(api: ServerApi, request: Any) -> dict[str, Any]:
     return result
 
 
+# ------------------------------------------------------------------ add-live-page
+
+def _local_host(host: str) -> bool:
+    """An address only one machine or one network reaches (localhost, a private address, a bare name)."""
+    host = host.lower().rstrip(".")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".lan", ".internal", ".home.arpa")):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
+def add_live_page(api: ServerApi, request: Any) -> dict[str, Any]:
+    """Register (or with replace, turn a page into) a live page: the stub naming ``url`` as <name>.html."""
+    if not isinstance(request, dict):
+        raise AuthoringRefused("invalid_request", "add-live-page takes a JSON object.")
+    fields = set(request) - {"command"}
+    if fields - LIVE_FIELDS or not {"folder", "name", "url", "title", "request_id"} <= fields:
+        raise AuthoringRefused("invalid_request", "add-live-page takes folder, name, url, title, request_id and "
+                                                  "optionally replace.")
+    url, title = request["url"], request["title"]
+    problem = html_live_pages.address_problem(url) or html_live_pages.title_problem(title)
+    if problem is not None:
+        raise AuthoringRefused("invalid_request", problem)
+    try:
+        stub = html_live_pages.stub(url, title)
+    except ValueError as error:
+        raise AuthoringRefused("invalid_request", str(error)) from None
+    page = {key: request[key] for key in ("folder", "name", "replace", "request_id") if key in request}
+    result = add_page(api, {**page, "html": stub})
+    if not result.get("accepted"):
+        return result
+    result.pop("warnings", None)
+    result.update({"state": "live_page_saved", "live_url": url, "title": title.strip()})
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if _local_host(host):
+        result["warnings"] = [{
+            "code": "local_address",
+            "message": f"{url} is reached only from one machine or network ({host}): the page opens on a device "
+                       "that can reach it (an address at localhost only on the machine where it runs) and "
+                       "elsewhere says it cannot reach it."}]
+    return result
+
+
 # ------------------------------------------------------------------ link check
 
 def _targets(text: str) -> dict[str, int]:
@@ -177,8 +237,7 @@ def check_links(api: ServerApi, source: str, original: str, updated: str) -> Non
     added = {target: line for target, line in _targets(updated).items() if target not in before}
     if not added:
         return
-    folder = source.partition("/")[0]
-    own = folder if CONNECTED_FOLDER.fullmatch(folder) else None
+    own = owner_of(source)
     pages = folder_pages(api, own) if own is not None else {}
     if pages is None:
         return
@@ -190,9 +249,9 @@ def check_links(api: ServerApi, source: str, original: str, updated: str) -> Non
         suggestion = next((path for path in pages if path.rpartition("/")[2] == name), None)
         if own is None:
             reason, message = ("html_page_other_folder",
-                               f"thoughts-html:{target}: only notes in a docs-* folder can link HTML pages, and only "
-                               "pages of their own folder.")
-        elif target.partition("/")[0] != own:
+                               f"thoughts-html:{target}: only notes of a Project's source folder can link HTML pages, "
+                               "and only pages of their own folder.")
+        elif owner_of(target) != own:
             reason, message = ("html_page_other_folder",
                                f"thoughts-html:{target} names a page of another folder; a note's PDF carries only "
                                f"the pages of its own folder ({own}). Add the page to {own} first.")

@@ -11,7 +11,9 @@ cards, as a second kind of study data: what the user liked and disliked in each 
 document.
 
 Status: server `document_feedback_v1` (branch feature/document-feedback). Android implements
-§5–§6. Desktop: not yet.
+§5–§6. Desktop: not yet. Pictures (§12): server `document_feedback_pictures_v1` (feature/feedback-pictures).
+Shared Projects (§13): server `project_link_feedback_comments_v1` (feature/shared-feedback-comments).
+Stars (§14): server `document_feedback_star_v1`.
 
 Everything that is not stated here is as in `review-card-feedback.md`. The section numbers
 "RCF §n" refer to that file.
@@ -174,12 +176,17 @@ Server (`tests/test_document_feedback.py`):
 11. The capability `document_feedback_drawing_v1` is advertised; a drawing syncs and its strokes
     change with later revisions while its anchor does not; `kind: "drawing"` without strokes,
     strokes without that kind, a point outside the unit square, an empty stroke, `resolved_at`
-    on a drawing, and a drawing in an HTML attachment give 422.
+    on a drawing, a drawing in an HTML attachment without a snapshot, and a snapshot on the PDF give 422.
 12. The capability `document_feedback_text_v1` is advertised; a text box syncs and its text and
     place change with later revisions while its anchor does not; `kind: "text"` without
     `text_box`, `text_box` without that kind, an empty or blank comment, a rect outside the unit
     square or with no width or height, a font size out of range, `resolved_at` on a text box, and
     a text box in an HTML attachment give 422.
+13. The capability `document_feedback_pictures_v1` is advertised; a comment of any kind but a
+    drawing, and a text box, sync with `pictures` and an edit changes them; an upper-case digest, a
+    media type other than PNG or JPEG, a size below 1 or not an integer, the same object twice, more
+    than 8 pictures, a non-list and pictures on a drawing give 422; retention keeps every picture's
+    object, also for a deleted record.
 
 Android: payload round-trip with unknown fields, the capability gate, local merge and sticky
 delete, create/edit/delete/undo revisions, and an instrumented check that a highlight is drawn
@@ -295,6 +302,46 @@ Clients list it behind "N from earlier versions" as in section 9, and do not dra
 Clients that do not know this section drop drawings as in section 9. Agents read a drawing as one on
 its page, without its points.
 
+### 10.1 Drawings in HTML attachments
+
+Capability: `"document_feedback_html_drawing_v1"`. Clients keep these drawings queued, and do not
+upload them, until the server advertises it.
+
+An HTML attachment has no fixed layout to draw on: an interactive page changes with zoom, hidden
+series and page state. So a drawing there is made on a snapshot: the client takes a picture of the
+page as the user sees it, the user draws on the picture, and the picture is kept with the strokes.
+
+```json
+{
+  "polarity": "neutral",
+  "kind": "drawing",
+  "view": "html_attachment",
+  "anchor": {
+    "version": 1,
+    "quote": {"exact": "Drawing", "prefix": "", "suffix": ""},
+    "pdf": {"document_id": "…", "pdf_sha256": "…", "regions": []},
+    "html_attachment": {"path": "docs-x/html/plots.html", "sha256": "…"},
+    "page_state": {"hash": "#plots"}
+  },
+  "drawing": {
+    "strokes": [{"points": [[0.41, 0.22], [0.47, 0.25]]}],
+    "snapshot": {"object_sha256": "…", "media_type": "image/png", "width": 2400, "height": 1500}
+  }
+}
+```
+
+- `drawing.snapshot` is required in an HTML attachment and refused on the PDF: `object_sha256` is
+  an object the client uploaded first (`POST /v1/objects`), `media_type` is `image/png` or
+  `image/jpeg`, and `width` and `height` are its size in pixels.
+- `drawing.strokes` are normalized to the snapshot (origin at its top left), not to the page.
+- The anchor is that of section 8 with the quote `"Drawing"`; `page_state.hash` is the page's
+  `location.hash` when the snapshot was taken.
+- Retention keeps the snapshot object as long as the record exists, deleted or not.
+- Like a drawing on the PDF it shows only while the page is `anchor.html_attachment.sha256`, and is
+  listed behind "N from earlier versions" otherwise. Clients show it as its snapshot with the strokes
+  on top, never drawn over the live page.
+- Agents read it as a drawing on that page; the connector can return the snapshot with the strokes.
+
 ## 11. Text boxes
 
 Capability: `"document_feedback_text_v1"` in `/v1/health` `capabilities`. Clients keep text boxes
@@ -342,3 +389,90 @@ versions" as in section 9 without being drawn there.
 
 Clients that do not know this section drop text boxes as in section 9. Agents read a text box as its
 text on its page, without its place.
+
+## 12. Pictures
+
+Capability: `"document_feedback_pictures_v1"` in `/v1/health` `capabilities`. Clients keep records
+with pictures queued, and do not upload them, until the server advertises it: an older server
+refuses the whole batch. They show them locally before that.
+
+A comment can carry pictures: a screenshot, a photo of a page of notes, a figure from somewhere
+else. The user adds them while writing a Like, a Dislike, a Question, another comment or a text box,
+and can add or remove them later.
+
+```json
+{
+  "polarity": "negative",
+  "comment": "Draw it like this",
+  "pictures": [
+    {"object_sha256": "…", "media_type": "image/jpeg", "width": 2048, "height": 1536}
+  ]
+}
+```
+
+- `pictures`: 0 to 8 pictures, oldest first, each an object the client uploaded first
+  (`POST /v1/objects`), as a drawing's snapshot (section 10.1): `object_sha256`, `media_type`
+  `image/png` or `image/jpeg`, and `width` and `height` in pixels. No object twice. An empty list
+  or no field is no picture.
+- Not on a drawing: a drawing is its strokes.
+- `pictures` is not part of the anchor: an edit may add or remove pictures (section 3).
+- Clients make a picture at most 2048 pixels on its longer side before uploading it: JPEG for a
+  photo, PNG for a screenshot or a drawing.
+- Retention keeps every picture's object as long as the record exists, deleted or not.
+
+**Showing.** A client shows a comment's pictures as thumbnails in its editor and wherever it lists
+the comment's text; a click opens the picture. A picture whose object is not here yet is fetched
+(`GET /v1/objects/{sha256}`), or shown as a placeholder.
+
+**Agents.** The connector's `document_feedback` tool lists `pictures` (their media type and size) with
+each record and returns the pictures themselves with the records (those of the newest comments). A
+client's Copy for agent text adds to the comment's line how many pictures it has and where to see
+them: ` [1 picture: the Thoughts document_feedback tool shows it]`, or
+` [2 pictures: the Thoughts document_feedback tool shows them]`.
+
+Clients that do not know this section keep the field as an unknown field and show the comment
+without its pictures.
+
+## 13. Shared Projects
+
+Capability: `"project_link_feedback_comments_v1"`. Feedback stays in its Library, except that the comments of kind
+`other` on the documents of a Project shared with another Library on the same server (`project-links.md`) cross to the
+other Library and back, edits, resolutions and deletions included (`project-links.md` 15.5). Likes, dislikes,
+questions, drawings and text boxes never cross. The copy has the same `feedback_id`, anchor and creation facts, its own
+`revision`, the PDF snapshot and pictures it names (copied as objects), and
+
+```json
+"shared_author": {"username": "dana"}
+```
+
+the username of the person in whose Library it was made. The field is server-set: the original has none, and a write of
+an app may send it back with any value or leave it out without changing it. A client shows the author next to the
+comment of a record with `shared_author` and otherwise keeps the field as an unknown field.
+
+## 14. Stars
+
+The person stars a piece of feedback to say "use this for my Mental Model": the page an agent
+writes about what they know and how they learn, which other agents read before they explain
+something new. Only starred document feedback goes into it (review cards always do).
+
+- `starred`: `true` when starred. Absent (or `false`) when not; a client removes the field when
+  the star is taken away, so a record from before stars and an unstarred one look the same.
+- Likes, dislikes, questions, drawings and text boxes can be starred. A comment (kind `other`)
+  never goes to agents, so it has no star: clients never offer it, a client that makes a record a
+  comment removes the field, and readers ignore a star on a comment. The server accepts it there
+  (an app that does not know stars keeps unknown fields when it edits a record, and refusing would
+  hold its whole batch).
+- Starring and unstarring are ordinary edits: revision + 1, `updated_at`, `origin_id`, every other
+  field kept. Change passage carries the star to the new record.
+- New feedback starts without a star. The feedback editor has a star toggle (☆ / ★, "Use for the
+  Mental Model"); a quick Like or Dislike that saves without the editor is unstarred. Existing
+  feedback is starred or unstarred from its popup (and, on the desktop, the sidebar's menu).
+- Server validation: `starred` is a JSON boolean when present (HTTP 422 otherwise). Before
+  `document_feedback_star_v1` servers already kept the field (unknown fields are allowed), so
+  clients need not wait for the capability.
+- Shared Projects (§13): the star stays with the person who gave it. It is a field each Library
+  keeps for itself (`project-links.md` 15.5): a copy made in the other Library has none, and
+  starring or unstarring is not copied.
+- The desktop's `thoughtsctl list-document-feedback` takes `"starred": true` (only starred) or
+  `false` (only unstarred) and says `starred` for each item; the Mental Model generator asks for
+  the starred ones, each with the text around its passage.

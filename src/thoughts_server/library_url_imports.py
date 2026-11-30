@@ -431,7 +431,8 @@ def import_pdf(
     url = request.get("url")
     checked_url(url)
     url = url.strip()
-    # A misspelt project fails before anything is downloaded.
+    # A misspelt project fails before anything is downloaded. A shared Project's replica takes the
+    # PDF like any Project, and the link copies it to the owner (protocol/project-links.md 3).
     find_project(catalogue(session, root, store, sources=False)["projects"], request.get("project"))
     session.rollback()  # no transaction stays open during the download
 

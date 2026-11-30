@@ -148,6 +148,16 @@ def failure_from_other_renderer(job: BuildJob, filename: str | None = None) -> b
     return (job.progress or {}).get("renderer_identity") != current_renderer_identity()
 
 
+def _failed_with_its_project(job: BuildJob, filename: str) -> bool:
+    """This job failed ``filename`` because its whole Project failed, not on its own."""
+    for item in (job.result or {}).get("failed_documents") or []:
+        if isinstance(item, dict) and (item.get("pdf_filename") or item.get("filename")) == filename:
+            code = item.get("code") or ""
+            message = item.get("message") or item.get("error") or ""
+            return code == "project_build_failed" or (isinstance(message, str) and message.startswith("project_build_failed:"))
+    return False
+
+
 def _document_failure_message(job: BuildJob, filename: str) -> str | None:
     """The failure message this job recorded for one of its PDFs."""
     for item in (job.result or {}).get("failed_documents") or []:
@@ -528,8 +538,11 @@ def _linked_publications(
     retired = _request_memo(session, ("retired_filenames",), lambda: retired_filenames(session))
     # An unchecked document keeps its PDF, but it is neither stale nor a build
     # target: the client sends no build input for it and the renderer refuses it.
+    # Nor is one whose document no Project declares any more.
     retired = retired | _request_memo(session, ("unselected_document_filenames", store is not None),
                                       lambda: _unselected_document_filenames(session, store))
+    retired = retired | _request_memo(session, ("undeclared_document_filenames", store is not None),
+                                      lambda: _undeclared_document_filenames(session, store))
     if target == "all":
         return _request_memo(session, ("linked_publications", store is not None),
                              lambda: _query_linked_publications(session, target, active_owners, retired))
@@ -668,6 +681,61 @@ def _effective_input_identity(target: str, entries: list[dict]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _input_entry_counts(publication: Publication | None) -> Callable[[dict], bool]:
+    """Which build-input entries can change ``publication``'s PDF.
+
+    A source folder's build inputs are the same list for every PDF of the folder: every figure,
+    table, page and linked paper of the folder. Counting all of them made one agent's new figure
+    or page rebuild every note of the folder (27 Nov 2026: 26 notes, ~1 min, ~9 MB per device,
+    several times an hour). A LaTeX PDF whose compiler recorded what it read depends only on the
+    assets and generated files of its folder that it read, and on the HTML pages it carries;
+    anything else (linked papers, other folders' files, roles other than asset and generated)
+    still counts. Without recorded dependencies (Markdown, shell escape, legacy) everything counts.
+    """
+    from .source_resources import is_html_source_path, publication_compiler_dependencies, publication_resource_paths
+    metadata = (publication.metadata_json or {}) if publication is not None else {}
+    dependencies = publication_compiler_dependencies(metadata)
+    project = publication.project if publication is not None else None
+    if dependencies is None or not project:
+        return lambda entry: True
+    carried = publication_resource_paths(metadata)
+
+    def counts(entry: dict) -> bool:
+        path = entry.get("path")
+        if not isinstance(path, str) or entry.get("role") not in {"asset", "generated"} \
+                or not path.startswith(project + "/"):
+            return True
+        if is_html_source_path(path, project) and path.lower().endswith((".html", ".htm")):
+            return carried is None or path in carried
+        return path in dependencies
+
+    return counts
+
+
+def _build_inputs_changed(
+    session: Session, publication: Publication | None, job: BuildJob, target: str,
+    latest_inputs: BuildInputSnapshot | None,
+) -> bool | None:
+    """Whether the build inputs that can change ``target``'s PDF differ from those ``job`` used.
+
+    The target's own snapshot then and now are compared on the entries that count for it
+    (``_input_entry_counts``): a re-upload that changed only other notes' files is no change.
+    None when the job did not record its snapshot of the target (the caller decides as before).
+    """
+    sources = (job.progress or {}).get("input_snapshot_sources")
+    built_sha256 = sources.get(target) if isinstance(sources, dict) else None
+    if not isinstance(built_sha256, str):
+        return None
+    if latest_inputs is None or latest_inputs.sha256 == built_sha256:
+        return False
+    built = session.get(BuildInputSnapshot, built_sha256)
+    if built is None:
+        return None
+    counts = _input_entry_counts(publication)
+    return (_effective_input_identity(target, [entry for entry in built.entries_json if counts(entry)])
+            != _effective_input_identity(target, [entry for entry in latest_inputs.entries_json if counts(entry)]))
+
+
 def _unbuilt_source_projects(session: Session, store: ObjectStore | None) -> dict[str, str]:
     if store is None:
         return {}
@@ -703,11 +771,19 @@ def _unselected_document_filenames(session: Session, store: ObjectStore | None) 
     return unselected_document_filenames(session, store)
 
 
+def _undeclared_document_filenames(session: Session, store: ObjectStore | None) -> set[str]:
+    """PDFs whose document no Project declares any more: the renderer refuses them as targets."""
+    from .library_projects import undeclared_document_filenames
+    return undeclared_document_filenames(session, store)
+
+
 def _build_target_filenames(session: Session, store: ObjectStore | None) -> list[str]:
     unselected = _request_memo(session, ("unselected_document_filenames", store is not None),
                                lambda: _unselected_document_filenames(session, store))
+    undeclared = _request_memo(session, ("undeclared_document_filenames", store is not None),
+                               lambda: _undeclared_document_filenames(session, store))
     return sorted(({p.filename for p in _linked_publications(session, "all", store)}
-                   | _unbuilt_source_projects(session, store).keys()) - unselected)
+                   | _unbuilt_source_projects(session, store).keys()) - unselected - undeclared)
 
 
 def _linked_input_snapshot_state(
@@ -783,12 +859,22 @@ def affected_document_filenames(
     all_filenames = _build_target_filenames(session, store)
     if target != "all":
         return [target]
-    if (
-        baseline is None
-        or _job_input_snapshot_identity(baseline) != input_snapshot_sha256
-        or baseline.toolchain_key != toolchain_key
-    ):
+    if baseline is None or baseline.toolchain_key != toolchain_key:
         return all_filenames
+    # Changed build inputs rebuild the PDFs whose own inputs that count for them changed
+    # (_build_inputs_changed), not the whole Library; a PDF the baseline did not record falls
+    # back to the old rule.
+    input_changed: set[str] = set()
+    if _job_input_snapshot_identity(baseline) != input_snapshot_sha256:
+        for publication in publications:
+            changed = _build_inputs_changed(
+                session, publication, baseline, publication.filename,
+                _latest_build_inputs(session, publication.filename),
+            )
+            if changed is None:
+                return all_filenames
+            if changed:
+                input_changed.add(publication.filename)
     changed_paths = list(
         session.scalars(
             select(Operation.entity_id).where(
@@ -804,7 +890,7 @@ def affected_document_filenames(
     page_stale = {publication.filename for publication in publications
                   if publication.project and _lacks_listed_pages(session, publication, store)}
     if not changed_paths:
-        return sorted(set(_unbuilt_source_projects(session, store)) | page_stale)
+        return sorted(set(_unbuilt_source_projects(session, store)) | page_stale | input_changed)
     projects = {publication.project for publication in publications if publication.project}
     affected = [
         publication.filename
@@ -816,7 +902,7 @@ def affected_document_filenames(
             since=baseline.source_frontier, store=store,
         )
     ]
-    return sorted(set(affected) | page_stale | _unbuilt_source_projects(session, store).keys())
+    return sorted(set(affected) | page_stale | input_changed | _unbuilt_source_projects(session, store).keys())
 
 
 def build_command(
@@ -845,6 +931,10 @@ def build_command(
             "--jobs",
             str(settings.build_parallel_jobs),
         )
+        if docs_root is not None:
+            # Its own workspace copy: a document whose source is gone fails alone, instead of
+            # failing every document of its Project (native_renderer._set_aside_missing_documents).
+            command.append("--set-aside-missing-documents")
         render_targets = [target] if target != "all" else affected_documents or []
         for render_target in dict.fromkeys(render_targets):
             command.extend(["--target", render_target])
@@ -1103,6 +1193,21 @@ def render_status(
             )
         )
     )))
+    # A Project that failed as a whole (project_build_failed: a sibling's missing input, its
+    # layout) failed every one of its documents, whatever their own inputs: any later change of
+    # that Project, or of a Project configuration, may fix it, so the next Sync builds it again.
+    # Without this, removing the document whose source was gone left all the others failed.
+    if failed_attempt and publication.project and _failed_with_its_project(job, target):
+        from .project_configuration import is_manifest_path
+        folder = publication.project.rstrip("/") + "/"
+        if any(path.startswith(folder) or is_manifest_path(path) for path in changed_paths):
+            return {
+                "status": "out_of_sync",
+                "reason": "Its Project changed after the build that failed it.",
+                "source_frontier": source_frontier,
+                "build": record,
+                "publication": publication_identity,
+            }
     # Recorded dependencies describe the PDF this job produced, so use them only for that PDF.
     relevant_source_change = _source_changes_affect(
         session, publication, changed_paths, projects,
@@ -1127,8 +1232,21 @@ def render_status(
         }
 
     latest_inputs = _latest_build_inputs(session, target)
+    changed_inputs = _build_inputs_changed(session, publication, job, target, latest_inputs)
+    if changed_inputs is not None:
+        if changed_inputs:
+            return {
+                "status": "out_of_sync",
+                "reason": "A generated build input changed after the server's latest build.",
+                "source_frontier": source_frontier,
+                "build": record,
+                "publication": publication_identity,
+            }
     input_snapshots = (job.progress or {}).get("input_snapshots")
-    if job.target == "all" and isinstance(input_snapshots, dict):
+    if changed_inputs is not None:
+        # Compared above on the entries that count for this PDF: nothing else to compare.
+        built_input_identity = current_input_identity = None
+    elif job.target == "all" and isinstance(input_snapshots, dict):
         built_input_identity = input_snapshots.get(target)
         current_input_identity = (linked_input_identities.get(target) if linked_input_identities is not None
                                   else _current_linked_effective_input_identity(session, target, store))
@@ -1143,7 +1261,8 @@ def render_status(
         current_input_identity = latest_inputs.sha256 if latest_inputs is not None else None
     input_snapshot_sources = (job.progress or {}).get("input_snapshot_sources")
     if (
-        job.target == "all"
+        changed_inputs is None
+        and job.target == "all"
         and isinstance(input_snapshot_sources, dict)
         and latest_inputs is not None
         and input_snapshot_sources.get(target) != latest_inputs.sha256
@@ -2035,6 +2154,19 @@ def _renderer_dependency_paths(artifact_root: Path, filename: str) -> list[str] 
     if not all(isinstance(path, str) for path in paths):
         return None
     return sorted(set(paths))
+
+
+def _renderer_html_pages(artifact_root: Path, filename: str) -> dict | None:
+    """The HTML pages the renderer made one PDF carry: whether all of its folder's, and which it links."""
+    try:
+        value = json.loads((artifact_root / "html-pages" / f"{filename}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    linked = value.get("linked") if isinstance(value, dict) else None
+    if (value.get("version") != 1 or value.get("target") != filename or not isinstance(value.get("carries_all"), bool)
+            or not isinstance(linked, list) or not all(isinstance(path, str) for path in linked)):
+        return None
+    return {"version": 1, "carries_all": value["carries_all"], "linked": sorted(set(linked))}
 
 
 def _building_document_changed(
@@ -4167,6 +4299,9 @@ class BuildWorker:
                 dependencies = _renderer_dependency_paths(artifact_root, path.name)
                 if dependencies is not None:
                     metadata["compiler_dependencies"] = {"version": 1, "paths": dependencies}
+                html_pages = _renderer_html_pages(artifact_root, path.name)
+                if html_pages is not None:
+                    metadata["html_pages"] = html_pages
                 if metadata.get("pdf_sha256") != record.sha256:
                     raise RuntimeError(f"published PDF does not match source index: {path.name}")
                 publication = session.get(Publication, path.name)

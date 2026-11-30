@@ -294,6 +294,12 @@ before parsing.
     machine could not wake the session it keeps the item for. Its woken entries get `handed_over_at` and
     `handover_reason`; a claim that device made for one of those sessions is given up (not an `answered` one).
     `200` with the handling record plus `"handed_over": n, "released": bool`.
+24. `GET /v1/agent-notes/changes?after=&wait=` (`agent_note_changes_v1`) — `{"cursor", "changed"}`. `cursor` is
+    `"<highest note sequence>.<highest reply sequence>"` over every device's notes and replies. Without `after` it
+    answers at once; with `after` it waits up to `wait` (0..30 s) until the cursor differs, then answers (`changed`
+    true), or answers the same cursor when the wait is over. It records nothing: no inbox listener row, no
+    delivery, no reply listening, so the Mac's Agent Notes can learn of a new note at once (and fetch the list)
+    without making `live` say a phone is there.
 
 ### Who hears a reply
 
@@ -435,6 +441,48 @@ topic's `label`, replies and pages in its scope record it in `covered_by`, the c
 (endpoint 8 with its `conversation_id`) also holds the replies to every device's notes in the
 scope, and endpoint 12 with its `conversation_id` lists the pages in the scope.
 
+### Pages sent to one session
+
+Capability `agent_note_asked_pages_v1`. A page the user sends (`origin.kind` `phone_page`) may name
+the session it is for in `origin.conversation_id`: a question about a mark of the reading overlay that
+session made (reading-overlays.md, "Asking about a mark"). Such a page is that session's own, as a reply
+is its note's session's:
+
+* **Coverage at arrival.** Its live listeners with that `conversation_id` (on any device; not topic
+  rows) cover it, and a waker of any device that can wake that conversation lists it with `role`
+  `sender`, before topic owners. Topic owners whose scope holds the page cover it too, after it.
+* **Page feed.** Endpoint 12 with that `conversation_id` lists the page, besides the pages of the topics
+  the conversation owns.
+* **Nobody there.** When the session neither listens nor can be woken (its machine is off past the
+  fallback time, it is gone, its waker handed it over), the page is answered as any page: topic owners,
+  then the responder (the fallback session).
+* A server without the capability treats the page as any page; senders need not check it.
+
+### Sessions on the server
+
+Capability `server_agents_v1`. A page that asks for a new session (`origin.start_session` true) with
+`origin.where` `"server"` is not for the wakers: the server claims it as it is stored and runs the session
+itself, and replies and pages for that session (`origin.conversation_id` `server-agent:<id>`) are claimed
+for it the same way. Wakers leave such pages, and replies to notes whose `origin.agent` is
+`thoughts-server-agent`, alone. See server-agents.md.
+
+### Copy for agent's text
+
+Capability `agent_note_copy_for_agent_v1`. Thoughts' Send to Agent (Mac) sends the text "Copy for agent"
+copies, as is, to one session: a page (`origin.kind` `phone_page`) with `origin.copy_for_agent` true and
+`origin.conversation_id` the session ("Pages sent to one session"). Its `message` may hold up to 60000
+characters (4000 for any other note), since a document with much feedback makes a long text. Wakers
+point the session to it as context the owner pasted; agents' `get_note` says to acknowledge it and wait
+for the owner's request, with no note in answer.
+
+### Mark notes
+
+A note whose `origin.kind` is `overlay_mark` explains a mark of a reading overlay
+(reading-overlays.md, "Mark notes"; capability `reading_overlay_mark_notes_v1`). Readers open it from
+its mark, so the server leaves it out of the inbox (endpoints 2 and 3), of the note list (`GET
+/v1/agent-notes`) and of push. Everything else is as for any note: `GET /v1/agent-notes/{id}`, its
+image, the receipt, replies and who hears them.
+
 ### Answering rules
 
 The user's rules for every agent that answers a reply or page live in one Library note named
@@ -489,7 +537,9 @@ Each entry is
 
 * `rect`: fractions of the image's width and height (0 to 1), inside the image.
 * `href`: `https://…`, `http://…`, or `thoughts-pdf-link:<Library filename>.pdf?page=<0-based page>`
-  (optionally `&x=&y=` in PDF points), the form PDF links to other Library PDFs take in the reader.
+  (optionally `&x=&y=` in PDF points, and `&rect=` with `agent_note_link_targets_v1`, below), the form
+  PDF links to other Library PDFs take in the reader, or a reading overlay's `open_url` with
+  `agent_note_overlay_links_v1` (below).
 * `label` (optional, <= 200 characters): the linked text, for lists and accessibility.
 
 At most 64 links, href <= 2048 characters; anything else is `invalid_agent_note`. Note records
@@ -502,6 +552,92 @@ The Mac's `send_note` fills `links` itself from `<a href>` elements of an HTML o
 measured in the same layout as the screenshot; a link to `<Library filename>.pdf#page=N`
 (1-based, as printed) becomes `thoughts-pdf-link:…?page=N-1`. The phone opens a tapped link in
 pan mode: a Library page in the reader (the same path as a PDF link), a web page in the browser.
+
+#### Links to a place in a PDF
+
+Capability `agent_note_link_targets_v1`. A page is too coarse for a long PDF (a web article saved as
+one tall page, a paper's equation), so a link may name a place in the page:
+
+* `thoughts-pdf-link:<Library filename>.pdf?page=<0-based>&x=<pt>&y=<pt>&rect=<x0>,<y0>,<x1>,<y1>`:
+  `x`, `y` and `rect` in PDF points of that page, origin at the bottom left of its crop box, as the
+  rest of the reader's links (the page's own, unrotated space, as a GoToR destination's). `rect`
+  (optional) is the passage, which the reader highlights. The parameters come in this order, each
+  number `-?[0-9]+(\.[0-9]+)?`, `rect`'s four separated by plain commas with `x0 <= x1` and
+  `y0 <= y1`; anything else is `invalid_agent_note`, and an href stays at most 2048 characters.
+* In the note's HTML or Markdown an agent writes the place by its text or its name; senders turn it
+  into the form above before sending:
+  * `<Library filename>.pdf#quote=<URL-encoded text>` (optionally with `&page=N`, 1-based, to start the
+    search there): the first occurrence of the text (whitespace and hyphenation at line ends ignored,
+    case kept; at most 300 characters), searched from that page on. Its rect covers the matched
+    glyphs (several lines become their union on the first page of the match). For example
+    `[the table](On-Policy_Distillation_-_Thinking_Machines_Lab_78b3d25ddf95_0ea4d1da.pdf#quote=Method%20Sampling%20Reward)`.
+  * `<Library filename>.pdf#<anchor>`: a named place as `\PdfLink` takes it (protocol/pdf-links.md:
+    `page.N`, a named destination such as `equation.1`, a doc-anchor name).
+  * `<Library filename>.pdf#page=N` stays the top of that page, as before (no request).
+* `POST /v1/pdf-locate` (any device of the Library): `{"filename" | "document_id", "quote"?, "page"?,
+  "anchor"?}` → `200 {"page": 0-based, "x", "y", "rect": [x0, y0, x1, y1] | null, "page_count"}`, or
+  `404 {"code": "not_found", "detail"}` when the PDF, the text or the anchor is not found (the detail says
+  which, and for a quote the closest text found, if any). The search uses the PDF's own text,
+  is cached per PDF sha256, and the answer is the place in the PDF version the Library has now.
+  * The request's `page` is 1-based, as the link's `&page=N`; the answer's `page` is 0-based, as the
+    href's. With a quote, the search starts at `page`, else at the anchor's page, else at the first
+    page. Without a quote, the answer is the anchor's place (`rect` null), or the top left of `page`.
+    At least one of `quote`, `anchor` and `page` is given.
+  * `x`, `y` are the top left of the place as displayed: for a quote the top left of `rect`, for an
+    anchor the point its destination names (`document-start` and `page.N`: the page's top left).
+  * A quote's answer also has `text`, the PDF's text that matched (spaces as the PDF has them), and
+    every answer `filename`, `document_id` and `pdf_sha256` (the PDF version searched).
+  * Matching: whitespace is left out on both sides (many PDFs have no space characters, only gaps),
+    a hyphen at the end of a line may be left out or matched by `-`, typographic quotes and dashes
+    match their plain forms, and ligatures their letters (NFKC). A page is read in the order of its
+    content stream; when the quote is not there in that order, the page's lines from top to bottom
+    are tried. A match may run on onto the next page.
+  * Text comes from the PDF's text layer (pdfminer, with each glyph's box), read once per page and
+    PDF version and kept under `<state_root>/pdf-text/<sha256>/`. A first search of a long PDF reads
+    no new page after 20 s and answers `not_found` saying so; the pages read are kept, so a second
+    request searches further. A scanned page has no text layer, which the detail says.
+  * Errors carry `code` and `error_code` (the same value) and `detail`: `404 not_found` (no such PDF,
+    a page past the last one, the quote or the anchor not found; for a quote `closest`:
+    `{"page": 0-based, "text", "matched_characters", "quote_characters"}`, the longest beginning of
+    the quote the searched pages have, at least 4 characters), `422 invalid_pdf_locate_request`
+    (not exactly one of `filename` and `document_id`, an empty or too long quote, a page below 1, an
+    anchor with other characters than an anchor name has), `422 not_a_pdf`, `422 pdf_unreadable`,
+    `413` for a body over 16 KiB.
+* A sender that cannot place a quote keeps the link at its page (or at the PDF's start) and reports a
+  warning (`link_not_placed`, with the server's detail) instead of failing the note. A sender whose
+  server lacks the capability does the same, without asking.
+* Readers open the PDF at that page, scroll so that (x, y) is near the top of the view, and highlight
+  `rect` until the next click or for a few seconds. A reader that does not know `rect` ignores it and
+  still goes to the page and point.
+
+#### Links to a reading overlay
+
+Capability `agent_note_overlay_links_v1`. A note about a reading guide can open it: the href is the
+overlay's `open_url` exactly as `POST /v1/reading-overlays` answers it (protocol/reading-overlays.md),
+
+* `thoughts://open/document?document_id=<document id>&overlay=<overlay id>`: both ids lowercase UUIDs,
+  in this order, nothing else; any other `thoughts:` href is `invalid_agent_note`.
+* The server does not look the overlay up: a link to an overlay deleted later stays in the note.
+* Readers open the document on the Overlay tab, on that overlay, shown (reading-overlays.md §4); a
+  document this device does not have says so. The phone has opened these since 3.0.2100, the Mac since
+  the reading-overlays build of 19 Nov 2026.
+* Senders keep such an href as written (`<a href="thoughts://open/document?…">` in HTML, or a Markdown
+  link) when the server has the capability, and otherwise drop the link with a warning.
+
+## Notes without a picture (capability `agent_note_text_pages_v1`, migration 0043)
+
+A page the user sends (`origin.kind` `phone_page`) may be words alone: `POST /v1/agent-notes` without
+`image`, with a non-empty `message` and no `links` (they are rectangles of the image). The desktop's New
+Note sends one when no document is open. Its record has `media_type`, `image_width`, `image_height`,
+`image_bytes`, `image_sha256` and `image_url` null, and `GET /v1/agent-notes/{id}/image` answers 404.
+An agent's note still needs its image.
+
+A reply to such a page is words, or a photo, alone: no `image` and no `strokes` (there is nothing to
+draw on). Its record's image fields and `image_url` are null and its image route answers 404. A reply
+to a note that has a picture still carries the drawn image.
+
+Clients show the message in place of the picture and offer no drawing tools for such a note. A client
+sends a page without a picture only to a server that lists the capability.
 
 ## Stroke document (schema 1)
 

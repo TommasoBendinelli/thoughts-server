@@ -36,6 +36,9 @@ from .config import Settings
 
 LIBRARY_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 REGISTRY_ENV = "THOUGHTS_LIBRARIES_FILE"
+# The Libraries of people who joined by accepting an invitation (account_libraries.py): a registry the
+# server itself writes, read together with the admin's (protocol/project-links.md 14.4).
+ACCOUNTS_ENV = "THOUGHTS_ACCOUNT_LIBRARIES_FILE"
 
 
 class LibraryRegistryError(ValueError):
@@ -53,6 +56,11 @@ class LibraryEntry:
 
 def registry_path() -> Path | None:
     value = os.environ.get(REGISTRY_ENV, "").strip()
+    return Path(value).expanduser() if value else None
+
+
+def account_registry_path() -> Path | None:
+    value = os.environ.get(ACCOUNTS_ENV, "").strip()
     return Path(value).expanduser() if value else None
 
 
@@ -126,6 +134,9 @@ def derive_settings(base: Settings, entry: LibraryEntry) -> Settings:
         worktree_root=worktree,
         docs_root=_relocated(base.docs_root, moves, entry.root / "docs"),
         source_bundle_root=_relocated(base.source_bundle_root, moves, entry.root / "source-bundle"),
+        # App updates (app_updates.py) belong to one Library: never the default Library's folder, even
+        # when THOUGHTS_APP_UPDATES_ROOT names one outside its state folder.
+        app_updates_root=_relocated(base.app_updates_root, moves, state / "app-updates"),
         # Bootstrap tokens configure the default Library's devices only.
         bootstrap_tokens={},
         # Another person's documents compile in a sandbox.
@@ -135,7 +146,8 @@ def derive_settings(base: Settings, entry: LibraryEntry) -> Settings:
 
 def _roots(settings: Settings) -> list[Path]:
     roots = [settings.object_root, settings.state_root, settings.worktree_root]
-    roots += [root for root in (settings.docs_root, settings.source_bundle_root) if root is not None]
+    roots += [root for root in (settings.docs_root, settings.source_bundle_root, settings.app_updates_root)
+              if root is not None]
     return [Path(root).resolve() for root in roots]
 
 
@@ -168,16 +180,33 @@ def validate_libraries(libraries: list[Settings]) -> None:
                         )
 
 
-def all_library_settings(base: Settings, path: Path | None = None) -> list[Settings]:
-    """The default Library first, then every enabled registry Library."""
+def all_library_settings(base: Settings, path: Path | None = None, accounts: Path | None = None) -> list[Settings]:
+    """The default Library first, then every enabled Library of the admin's registry, then those of
+    the people who joined by invitation (the server's own registry)."""
     entries = read_registry(path if path is not None else registry_path())
+    entries += read_registry(accounts if accounts is not None else account_registry_path())
     libraries = [base] + [derive_settings(base, entry) for entry in entries if entry.enabled]
     validate_libraries(libraries)
     return libraries
 
 
 def library_names(path: Path | None = None) -> dict[str, str]:
-    return {entry.id: entry.name for entry in read_registry(path if path is not None else registry_path())}
+    entries = read_registry(path if path is not None else registry_path())
+    if path is None:
+        entries += read_registry(account_registry_path())
+    return {entry.id: entry.name for entry in entries}
+
+
+def registry_stamp() -> tuple:
+    """Changes when either registry file does: processes compare it to load Libraries added since."""
+    stamp = []
+    for path in (registry_path(), account_registry_path()):
+        try:
+            status = path.stat() if path is not None else None
+        except OSError:
+            status = None
+        stamp.append((str(path), status.st_mtime_ns, status.st_size) if status is not None else (str(path), None, None))
+    return tuple(stamp)
 
 
 def library_settings(base: Settings, library_id: str, path: Path | None = None) -> Settings:
@@ -198,7 +227,8 @@ def library_environment(settings: Settings, environ: dict[str, str] | None = Non
     """
     environment = dict(os.environ if environ is None else environ)
     default_library = environment.get("THOUGHTS_DEFAULT_LIBRARY_ID", "").strip() or "default"
-    for name in (REGISTRY_ENV, "THOUGHTS_LIBRARY", "THOUGHTS_DOCS_ROOT", "THOUGHTS_SOURCE_BUNDLE_OUTPUT"):
+    for name in (REGISTRY_ENV, ACCOUNTS_ENV, "THOUGHTS_LIBRARY", "THOUGHTS_DOCS_ROOT",
+                 "THOUGHTS_SOURCE_BUNDLE_OUTPUT", "THOUGHTS_APP_UPDATES_ROOT"):
         environment.pop(name, None)
     environment.update({
         "THOUGHTS_DEFAULT_LIBRARY_ID": settings.library_id,
@@ -216,6 +246,8 @@ def library_environment(settings: Settings, environ: dict[str, str] | None = Non
         environment["THOUGHTS_DOCS_ROOT"] = str(settings.docs_root)
     if settings.source_bundle_root is not None:
         environment["THOUGHTS_SOURCE_BUNDLE_OUTPUT"] = str(settings.source_bundle_root)
+    if settings.app_updates_root is not None:
+        environment["THOUGHTS_APP_UPDATES_ROOT"] = str(settings.app_updates_root)
     # Always explicit: the sandbox is on by default where it exists, so "off" must be said.
     environment["THOUGHTS_SANDBOX_BUILDS"] = "true" if settings.sandbox_builds else "false"
     if settings.library_id != default_library:

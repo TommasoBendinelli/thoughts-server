@@ -27,6 +27,7 @@ from thoughts_server.models import (
     SourceFile,
 )
 from thoughts_server.schemas import SyncPlan
+from real_pdf import real_pdf
 
 
 def operation(
@@ -2297,7 +2298,7 @@ def test_unlinked_library_removal_is_hash_checked_and_preserves_sources(
 ):
     docs_root = tmp_path / "docs"
     configured = replace(settings, docs_root=docs_root)
-    pdf = b"%PDF-1.7\nunlinked\n"
+    pdf = real_pdf("unlinked")
     with TestClient(create_app(configured)) as active:
         digest = upload(active, auth_headers, pdf)
         imported = active.post(
@@ -2351,7 +2352,7 @@ def test_unlinked_library_display_name_preserves_pdf_identity(
 ):
     docs_root = tmp_path / "docs"
     configured = replace(settings, docs_root=docs_root)
-    pdf = b"%PDF-1.7\nunlinked display name\n"
+    pdf = real_pdf("unlinked display name")
     with TestClient(create_app(configured)) as active:
         digest = upload(active, auth_headers, pdf)
         imported = active.post(
@@ -2457,7 +2458,7 @@ def test_library_removal_rejects_source_linked_publications(settings, auth_heade
     docs_root = tmp_path / "docs"
     (docs_root / "current_pdfs").mkdir(parents=True)
     configured = replace(settings, docs_root=docs_root)
-    pdf = b"%PDF-1.7\nlinked\n"
+    pdf = real_pdf("linked")
     with TestClient(create_app(configured)) as active:
         digest = upload(active, auth_headers, pdf)
         (docs_root / "current_pdfs/linked.pdf").write_bytes(pdf)

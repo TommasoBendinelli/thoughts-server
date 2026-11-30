@@ -58,6 +58,17 @@ PDF_LINK_URI_PREFIX = "manual-pdflink:"
 CROSS_PDF_LINK_URI_PREFIX = "manual-cross-pdflink:"
 PDF_LINK_ANCHOR_SEPARATOR = "?anchor="
 PDF_LINK_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# The anchor of a \PdfLink (resolve_pdf_anchor): document-start, a hand-made
+# doc-anchor: annotation, page.N, or a named destination of the PDF itself, such
+# as hyperref's equation.1, figure.caption.3, subsection.2.1, appendix.A,
+# section*.10 or cite.doe:2020. Colons and asterisks occur in those names; neither
+# is special in \detokenize (the build's \PdfLink), a URI or a Markdown fragment.
+# A destination whose name uses any other character cannot be linked.
+PDF_LINK_ANCHOR_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:*-]*$")
+# page.N: the N-th page of the file (1-based, as read_document numbers pages),
+# for every PDF; it stands for the page even when the PDF's own page.N
+# destination (hyperref's, which counts printed page numbers) is elsewhere.
+PDF_LINK_PAGE_ANCHOR = re.compile(r"^page\.([1-9][0-9]{0,6})$")
 PDF_LINK_ANNOTATION_PREFIX = "doc-anchor:"
 SOURCE_LABEL_PREFIX = "source-label:"
 SOURCE_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
@@ -260,7 +271,8 @@ def retired_tex_link_problem(uri: str, docs_root: Path, source_project: str | No
 def _source_link_payload(payload: str, command: str) -> tuple[str, str, str | None]:
     """(path, label, ignored fragment) of a SourceLink payload.
 
-    LaTeX always writes ``path?label=name``. A Markdown link may omit the label
+    LaTeX always writes ``path?label=name``; the name document-start opens the
+    document's start, as for \\PdfLink. A Markdown link may omit the label
     (document start) and may carry a fragment that names no Source label; the
     link then opens the document start and the build reports the fragment.
     """
@@ -268,7 +280,9 @@ def _source_link_payload(payload: str, command: str) -> tuple[str, str, str | No
     path, separator, label = payload.partition(TEX_LINK_LABEL_SEPARATOR)
     if not path or (separator and not label):
         raise ValueError(f"malformed {command} URI: {payload!r}")
-    resolved_label = SOURCE_LABEL_PREFIX + validate_source_label(unquote(label)) if separator else "document-start"
+    # No label, or the label document-start (as \PdfLink takes it), opens the document's start.
+    name = unquote(label) if separator else "document-start"
+    resolved_label = "document-start" if name == "document-start" else SOURCE_LABEL_PREFIX + validate_source_label(name)
     return unquote(path), resolved_label, unquote(fragment) if hash_mark else None
 
 
@@ -300,9 +314,20 @@ def validate_source_label(label: str) -> str:
 
 
 def validate_pdf_link_identifier(value: str, description: str) -> str:
+    if description == "anchor name":
+        return validate_pdf_link_anchor(value)
     if not PDF_LINK_IDENTIFIER_PATTERN.fullmatch(value):
         raise ValueError(
             f"invalid PdfLink {description} {value!r}; use letters, digits, dots, underscores, or hyphens"
+        )
+    return value
+
+
+def validate_pdf_link_anchor(value: str) -> str:
+    if not PDF_LINK_ANCHOR_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"invalid PdfLink anchor name {value!r}; use document-start, page.N, a doc-anchor: name or a "
+            "named destination of the PDF (letters, digits, dots, colons, asterisks, underscores, or hyphens)"
         )
     return value
 
@@ -316,7 +341,7 @@ def parse_pdf_link_uri(uri: str) -> tuple[str, str] | None:
         raise ValueError(f"malformed PdfLink URI: {uri!r}")
     return (
         validate_pdf_link_identifier(unquote(paper_key), "paper key"),
-        validate_pdf_link_identifier(unquote(anchor_name), "anchor name"),
+        validate_pdf_link_anchor(unquote(anchor_name)),
     )
 
 
@@ -326,7 +351,7 @@ def parse_cross_pdf_link_uri(uri: str) -> tuple[str, str, str] | None:
     selector, separator, anchor = uri[len(CROSS_PDF_LINK_URI_PREFIX):].partition(PDF_LINK_ANCHOR_SEPARATOR)
     if not separator or not selector or not anchor:
         raise ValueError(f"malformed CrossPdfLink URI: {uri!r}")
-    selector, anchor = unquote(selector), validate_pdf_link_identifier(unquote(anchor), "anchor name")
+    selector, anchor = unquote(selector), validate_pdf_link_anchor(unquote(anchor))
     parts = PurePosixPath(selector).parts
     if len(parts) != 2 or not parts[0].startswith("docs-") or parts[0] == "docs-":
         raise ValueError(f"invalid CrossPdfLink target {selector!r}")
@@ -772,6 +797,201 @@ def annotation_coordinates(annotation: DictionaryObject) -> tuple[float, float]:
     raise ValueError("annotation has neither usable QuadPoints nor Rect geometry")
 
 
+@dataclass(frozen=True)
+class PdfAnchorIndex:
+    """Every place of one PDF a \\PdfLink anchor can name (resolve_pdf_anchor).
+
+    ``pages`` holds the (left, top) corner of each page's crop box. ``doc_anchors``
+    maps a doc-anchor: name to the target of each annotation with that name (more
+    than one is an error only when a link uses the name), or to the reason its
+    geometry is unusable. ``destinations`` maps each named destination of the PDF
+    to (page, left, top); ``unresolved_destinations`` names those whose page is
+    not one of the PDF's.
+    """
+    pages: tuple[tuple[float, float], ...]
+    doc_anchors: dict[str, tuple[tuple[int, float, float] | str, ...]]
+    destinations: dict[str, tuple[int, float, float]]
+    unresolved_destinations: tuple[str, ...] = ()
+
+
+def _number(value: object) -> float | None:
+    if hasattr(value, "get_object"):
+        value = value.get_object()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def destination_point(reader: PdfReader, page_number: int, kind: str, arguments: list) -> tuple[float, float]:
+    """(left, top) a reader shows for an explicit destination of that kind (PDF 32000 12.3.2.2).
+
+    /XYZ left top, /FitH and /FitBH top, /FitV and /FitBV left, /FitR left bottom
+    right top; /Fit and /FitB name the whole page. A missing or null coordinate is
+    the crop box's left or top edge, and every point is kept inside the crop box.
+    """
+    box = reader.pages[page_number].cropbox
+    left_edge, right_edge = float(box.left), float(box.right)
+    bottom_edge, top_edge = float(box.bottom), float(box.top)
+    values = [_number(value) for value in arguments]
+
+    def argument(index: int) -> float | None:
+        return values[index] if index < len(values) else None
+
+    left = top = None
+    if kind == "/XYZ":
+        left, top = argument(0), argument(1)
+    elif kind in {"/FitH", "/FitBH"}:
+        top = argument(0)
+    elif kind in {"/FitV", "/FitBV"}:
+        left = argument(0)
+    elif kind == "/FitR":
+        left, top = argument(0), argument(3)
+    left = left_edge if left is None else min(max(left, left_edge), right_edge)
+    top = top_edge if top is None else min(max(top, bottom_edge), top_edge)
+    return left, top
+
+
+def _destination_target(reader: PdfReader, destination) -> tuple[int, float, float] | None:
+    """(page, left, top) of a pypdf Destination, or None when its page is not one of the PDF's."""
+    page = destination.get("/Page")
+    page_number = page if isinstance(page, int) and not isinstance(page, bool) else None
+    if page_number is None:
+        try:
+            page_number = reader.get_destination_page_number(destination)
+        except (KeyError, ValueError, AttributeError, TypeError):
+            page_number = None
+    if page_number is None or not 0 <= int(page_number) < len(reader.pages):
+        return None
+    page_number = int(page_number)
+    kind = str(destination.get("/Type", "/XYZ"))
+    arguments = {
+        "/XYZ": ["/Left", "/Top"], "/FitH": ["/Top"], "/FitBH": ["/Top"], "/FitV": ["/Left"],
+        "/FitBV": ["/Left"], "/FitR": ["/Left", "/Bottom", "/Right", "/Top"],
+    }.get(kind, [])
+    left, top = destination_point(reader, page_number, kind, [destination.get(name) for name in arguments])
+    return page_number, left, top
+
+
+def pdf_anchor_index(reader: PdfReader) -> PdfAnchorIndex:
+    pages = tuple((float(page.cropbox.left), float(page.cropbox.top)) for page in reader.pages)
+    doc_anchors: dict[str, list[tuple[int, float, float] | str]] = {}
+    for page_number, page in enumerate(reader.pages):
+        for annotation_reference in page.get("/Annots") or []:
+            annotation = annotation_reference.get_object()
+            if str(annotation.get("/Subtype", "")) == "/Link":
+                continue
+            contents = annotation.get("/Contents")
+            contents = str(contents).strip() if contents is not None else ""
+            if not contents.startswith(PDF_LINK_ANNOTATION_PREFIX):
+                continue
+            name = contents[len(PDF_LINK_ANNOTATION_PREFIX):]
+            try:
+                left, top = annotation_coordinates(annotation)
+            except ValueError as exc:
+                doc_anchors.setdefault(name, []).append(str(exc))
+                continue
+            # A little above and left of the annotation, so its line is in view.
+            crop_left, crop_top = pages[page_number]
+            doc_anchors.setdefault(name, []).append(
+                (page_number, max(crop_left, left - 12.0), min(crop_top, top + 12.0)))
+    destinations: dict[str, tuple[int, float, float]] = {}
+    unresolved: list[str] = []
+    try:
+        named = reader.named_destinations
+    except Exception:  # noqa: BLE001 - a broken name tree only loses its names.
+        named = {}
+    for name, destination in named.items():
+        target = _destination_target(reader, destination)
+        if target is None:
+            unresolved.append(str(name))
+        else:
+            destinations[str(name)] = target
+    return PdfAnchorIndex(pages, {name: tuple(found) for name, found in doc_anchors.items()},
+                          destinations, tuple(sorted(unresolved)))
+
+
+_PDF_ANCHOR_INDEX_CACHE: dict[str, tuple[tuple[int, ...], PdfAnchorIndex]] = {}
+
+
+def pdf_anchor_index_of(path: Path) -> PdfAnchorIndex:
+    """pdf_anchor_index of a PDF file, kept while the file is unchanged (a build links it many times)."""
+    status = path.stat()
+    # A replaced file (a new inode) or a rewritten one (size, times) is read again.
+    identity = (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+    cached = _PDF_ANCHOR_INDEX_CACHE.get(str(path))
+    if cached is not None and cached[0] == identity:
+        return cached[1]
+    index = pdf_anchor_index(PdfReader(str(path)))
+    if len(_PDF_ANCHOR_INDEX_CACHE) > 64:
+        _PDF_ANCHOR_INDEX_CACHE.clear()
+    _PDF_ANCHOR_INDEX_CACHE[str(path)] = (identity, index)
+    return index
+
+
+def pdf_anchor_names(index: PdfAnchorIndex) -> list[str]:
+    """Every anchor a link may name in the indexed PDF, page.N for each page included."""
+    names = {"document-start", *(f"page.{number}" for number in range(1, len(index.pages) + 1))}
+    names.update(name for name in index.doc_anchors if PDF_LINK_ANCHOR_PATTERN.fullmatch(name))
+    names.update(name for name in index.destinations if PDF_LINK_ANCHOR_PATTERN.fullmatch(name))
+    return sorted(names)
+
+
+def close_pdf_anchor_names(index: PdfAnchorIndex, anchor: str, limit: int = 5) -> list[str]:
+    """The anchors of the PDF closest to ``anchor``, for a message about a missing one."""
+    import difflib
+    candidates = [name for name in pdf_anchor_names(index) if not name.startswith("page.")]
+
+    def similarity(name: str) -> float:
+        return difflib.SequenceMatcher(None, anchor.casefold(), name.casefold()).ratio()
+
+    ranked = sorted(candidates, key=lambda name: (-similarity(name), name))
+    close = [name for name in ranked if similarity(name) >= 0.6][:limit]
+    if not close:
+        # eq.7, Eq7 or equation7: the same number, in a name of the PDF.
+        digits = re.findall(r"[0-9]+(?:\.[0-9]+)*", anchor)
+        if digits:
+            close = [name for name in ranked if name.endswith("." + digits[-1])][:limit]
+    return close
+
+
+def resolve_pdf_anchor(index: PdfAnchorIndex, anchor: str, where: object) -> tuple[int, float, float]:
+    """(page, left, top) an anchor of a \\PdfLink names in the indexed PDF.
+
+    In this order: document-start (the top of the first page); a doc-anchor:
+    annotation, which must be the only one with that name; page.N (the top of the
+    N-th page of the file); a named destination of the PDF. So a hand-made
+    doc-anchor wins over a destination with the same name. ``where`` names the
+    PDF in messages.
+    """
+    validate_pdf_link_anchor(anchor)
+    if anchor == "document-start":
+        if not index.pages:
+            raise ValueError(f"PdfLink target {where} has no pages")
+        return 0, *index.pages[0]
+    annotations = index.doc_anchors.get(anchor, ())
+    if len(annotations) > 1:
+        raise ValueError(f"PdfLink anchor {anchor!r} occurs {len(annotations)} times in {where}")
+    if annotations:
+        if isinstance(annotations[0], str):
+            raise ValueError(f"PdfLink anchor {anchor!r} in {where} {annotations[0]}")
+        return annotations[0]
+    if (page := PDF_LINK_PAGE_ANCHOR.fullmatch(anchor)) is not None:
+        number = int(page.group(1))
+        if number > len(index.pages):
+            pages = (f"it has {len(index.pages)} page(s), page.1 to page.{len(index.pages)}"
+                     if index.pages else "it has no pages")
+            raise ValueError(f"PdfLink anchor {anchor!r} is outside {where}: {pages}")
+        return number - 1, *index.pages[number - 1]
+    if anchor in index.destinations:
+        return index.destinations[anchor]
+    close = close_pdf_anchor_names(index, anchor)
+    hint = f"; close names: {', '.join(close)}" if close else ""
+    raise ValueError(
+        f"PdfLink anchor {anchor!r} was not found in {where}: it is neither a doc-anchor: annotation nor a "
+        f"named destination of the PDF{hint} (the PDF's anchors: GET /v1/pdf-anchors, the pdf_anchors tool)"
+    )
+
+
 def pdf_link_target(
     docs_root: Path,
     source_pdf: Path,
@@ -779,46 +999,9 @@ def pdf_link_target(
     anchor_name: str,
     source_project: str | None = None,
 ) -> PdfLinkTarget:
-    validated_anchor = validate_pdf_link_identifier(anchor_name, "anchor name")
+    validated_anchor = validate_pdf_link_anchor(anchor_name)
     target_pdf = pdf_link_pdf(docs_root, source_pdf, paper_key, source_project)
-    marker = f"{PDF_LINK_ANNOTATION_PREFIX}{validated_anchor}"
-    reader = PdfReader(str(target_pdf))
-    if validated_anchor == "document-start":
-        if not reader.pages:
-            raise ValueError(f"PdfLink target {target_pdf} has no pages")
-        crop_box = reader.pages[0].cropbox
-        return PdfLinkTarget(
-            paper_key=paper_key,
-            anchor_name=validated_anchor,
-            pdf_path=target_pdf,
-            page_number=0,
-            left=float(crop_box.left),
-            top=float(crop_box.top),
-        )
-    matches: list[tuple[int, DictionaryObject]] = []
-    for page_number, page in enumerate(reader.pages):
-        for annotation_reference in page.get("/Annots") or []:
-            annotation = annotation_reference.get_object()
-            if str(annotation.get("/Subtype", "")) == "/Link":
-                continue
-            contents = annotation.get("/Contents")
-            if contents is not None and str(contents).strip() == marker:
-                matches.append((page_number, annotation))
-
-    if not matches:
-        raise ValueError(f"PdfLink anchor {validated_anchor!r} was not found in {target_pdf}")
-    if len(matches) != 1:
-        raise ValueError(f"PdfLink anchor {validated_anchor!r} occurs {len(matches)} times in {target_pdf}")
-
-    page_number, annotation = matches[0]
-    try:
-        left, top = annotation_coordinates(annotation)
-    except ValueError as exc:
-        raise ValueError(f"PdfLink anchor {validated_anchor!r} in {target_pdf} {exc}") from exc
-    page = reader.pages[page_number]
-    crop_box = page.cropbox
-    left = max(float(crop_box.left), left - 12.0)
-    top = min(float(crop_box.top), top + 12.0)
+    page_number, left, top = resolve_pdf_anchor(pdf_anchor_index_of(target_pdf), validated_anchor, target_pdf)
     return PdfLinkTarget(
         paper_key=paper_key,
         anchor_name=validated_anchor,

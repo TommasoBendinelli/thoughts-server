@@ -82,6 +82,15 @@ RESPONDER_CAPABILITY = "agent_note_responder_v1"
 RESPONDER_NOTE_ID = "*"
 # origin.kind of a page the user sends to the agents (the phone's study mode, the Mac's Send Page).
 PHONE_PAGE_KIND = "phone_page"
+# A reading overlay mark's explanation (protocol/reading-overlays.md, "Mark notes"): opened from its mark, so it
+# is in no inbox, no list and no push; GET by id, its image and replies work as for any note.
+MARK_NOTE_KIND = "overlay_mark"
+
+
+def not_a_mark_note():
+    """The SQL condition that leaves out mark notes (``origin.kind`` overlay_mark)."""
+    kind = AgentNote.origin["kind"].as_string()
+    return or_(kind.is_(None), kind != MARK_NOTE_KIND)
 # Who answers a reply or a page: covered_by at arrival and one claim per item ("Who answers").
 CLAIMS_CAPABILITY = "agent_note_claims_v1"
 # A session that the user made responsible for a topic: a scoped listener ("Topic owners").
@@ -90,6 +99,9 @@ OWNERS_CAPABILITY = "agent_note_owners_v1"
 RULES_CAPABILITY = "agent_note_rules_v1"
 # The user chooses which agent answers the replies to a note ("The user's choice").
 ANSWER_BY_CAPABILITY = "agent_note_answer_by_v1"
+# A page the user sends may be words alone, without a picture; so may the replies to it ("Notes without a
+# picture"). Before 29 Nov 2026 every note and reply carried an image.
+TEXT_PAGES_CAPABILITY = "agent_note_text_pages_v1"
 ANSWER_BY_ROLES = ("sender", "owner", "responder")
 ANSWER_BY_REFUSAL = "the user chose another agent to answer this note"
 # Reply wakers: a program on each machine wakes that machine's sessions when a reply or page is theirs
@@ -117,6 +129,8 @@ RULES_FILENAME = "agent-note-rules.md"
 # The user's Mental Model (Review › Mental Model on the Mac): the Library note mental-model.md, which the Mac's
 # Refresh rewrites. Every agent and service reads this one copy (GET /v1/mental-model).
 MENTAL_MODEL_CAPABILITY = "mental_model_v1"
+# GET /v1/agent-notes/changes: a desktop app waits for the next note or reply without being a listener.
+CHANGES_CAPABILITY = "agent_note_changes_v1"
 MENTAL_MODEL_FILENAME = "mental-model.md"
 MAX_SCOPE_ITEMS = 200
 MAX_SCOPE_ITEM_CHARACTERS = 128
@@ -124,12 +138,25 @@ MAX_LABEL_CHARACTERS = 200
 MAX_LINKS = 64
 MAX_LINK_HREF_CHARACTERS = 2048
 MAX_LINK_LABEL_CHARACTERS = 200
-# The phone opens these: web pages, and a page of a Library PDF (0-based, as PDF links in the reader).
-LINK_SCHEMES = ("https", "http", "thoughts-pdf-link")
+# The phone opens these: web pages, a page of a Library PDF (0-based, as PDF links in the reader), and
+# a reading overlay of a Library PDF (thoughts://open/document?…&overlay=…, agent_note_overlay_links_v1).
+LINK_SCHEMES = ("https", "http", "thoughts-pdf-link", "thoughts")
+# A place in the page: x, y and the passage's rect [x0, y0, x1, y1] in PDF points from the bottom left
+# of the page's crop box ("Links to a place in a PDF", agent_note_link_targets_v1).
+LINK_TARGETS_CAPABILITY = "agent_note_link_targets_v1"
+_POINT = r"-?[0-9]+(?:\.[0-9]+)?"
 REMOTE_PDF_LINK = re.compile(
     r"thoughts-pdf-link:[A-Za-z0-9][A-Za-z0-9_.-]*\.pdf\?page=[0-9]{1,6}"
-    r"(?:&x=-?[0-9]+(?:\.[0-9]+)?)?(?:&y=-?[0-9]+(?:\.[0-9]+)?)?"
+    rf"(?:&x={_POINT})?(?:&y={_POINT})?(?:&rect=(?P<rect>{_POINT},{_POINT},{_POINT},{_POINT}))?"
 )
+# A reading overlay's link (protocol/reading-overlays.md, open_url): its document opens on the Overlay tab,
+# on that overlay. Exactly the form the server answers with, both ids lowercase UUIDs.
+OVERLAY_LINKS_CAPABILITY = "agent_note_overlay_links_v1"
+# A page may be sent to one session (origin.conversation_id): a question about a mark of the reading overlay
+# that session made. That session covers it first and lists it in its page feed ("Pages sent to one session").
+ASKED_PAGES_CAPABILITY = "agent_note_asked_pages_v1"
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+OVERLAY_LINK = re.compile(rf"thoughts://open/document\?document_id={_UUID}&overlay={_UUID}")
 MAX_CAPTURE_CHARACTERS = 128
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
@@ -138,6 +165,10 @@ MAX_IMAGE_SIDE = 8192
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_TITLE_CHARACTERS = 200
 MAX_MESSAGE_CHARACTERS = 4000
+# Thoughts' Send to Agent: a page whose origin.copy_for_agent is true carries Copy for agent's text as is, which can be
+# long (a document with much feedback); its message may hold this much ("Copy for agent's text").
+MAX_COPY_FOR_AGENT_CHARACTERS = 60000
+COPY_FOR_AGENT_CAPABILITY = "agent_note_copy_for_agent_v1"
 MAX_QUESTION_CHARACTERS = 500
 MAX_ORIGIN_BYTES = 16 * 1024
 MAX_STROKE_DOCUMENT_BYTES = 2 * 1024 * 1024
@@ -148,6 +179,8 @@ MEDIA_TYPES = ("image/png", "image/jpeg")
 
 INBOX_LIMIT = 20
 INBOX_MAX_WAIT = 30
+# The longest wait of GET /v1/agent-notes/changes.
+CHANGES_MAX_WAIT = 30
 INBOX_UNDELIVERED_WINDOW = timedelta(hours=24)
 REPLY_FEED_LIMIT = 50
 REPLY_FEED_MAX_WAIT = 60
@@ -284,6 +317,19 @@ def optional_origin(payload: dict) -> dict | None:
     return origin
 
 
+def remote_pdf_link_problem(href: str) -> str | None:
+    """Why a thoughts-pdf-link href is not one the readers open, or None."""
+    match = REMOTE_PDF_LINK.fullmatch(href)
+    if match is None:
+        return ("must look like thoughts-pdf-link:<Library filename>.pdf?page=<0-based page>, optionally "
+                "followed by &x=<pt>&y=<pt>&rect=<x0>,<y0>,<x1>,<y1>")
+    if match.group("rect"):
+        x0, y0, x1, y1 = (float(value) for value in match.group("rect").split(","))
+        if x0 > x1 or y0 > y1:
+            return "rect must be x0,y0,x1,y1 with x0 <= x1 and y0 <= y1"
+    return None
+
+
 def optional_links(payload: dict) -> list[dict] | None:
     """The note's links: [{rect: [x, y, w, h] as fractions of the image, href, label?}], or None."""
     links = payload.get("links")
@@ -314,8 +360,11 @@ def optional_links(payload: dict) -> list[dict] | None:
         scheme = href.split(":", 1)[0].lower() if ":" in href else ""
         if scheme not in LINK_SCHEMES:
             raise invalid(f"{where}.href must start with one of {', '.join(s + ':' for s in LINK_SCHEMES)}")
-        if scheme == "thoughts-pdf-link" and not REMOTE_PDF_LINK.fullmatch(href):
-            raise invalid(f"{where}.href must look like thoughts-pdf-link:<Library filename>.pdf?page=<0-based page>")
+        if scheme == "thoughts-pdf-link" and (problem := remote_pdf_link_problem(href)) is not None:
+            raise invalid(f"{where}.href {problem}")
+        if scheme == "thoughts" and OVERLAY_LINK.fullmatch(href) is None:
+            raise invalid(f"{where}.href must be a reading overlay's open_url, "
+                          "thoughts://open/document?document_id=<document id>&overlay=<overlay id> (lowercase UUIDs)")
         if scheme in ("http", "https") and not re.match(r"https?://[^\s/?#]+", href, re.I):
             raise invalid(f"{where}.href is not a web address")
         entry = {"rect": [round(max(0.0, x), 6), round(max(0.0, y), 6), round(width, 6), round(height, 6)], "href": href}
@@ -550,7 +599,8 @@ def reply_record(reply: AgentNoteReply, photo: AgentNoteReplyPhoto | None = None
         "image_height": reply.image_height,
         "image_bytes": reply.image_bytes,
         "image_sha256": reply.image_sha256,
-        "image_url": f"/v1/agent-notes/replies/{reply.id}/image",
+        # Null for a reply of words alone to a page without a picture (TEXT_PAGES_CAPABILITY).
+        "image_url": f"/v1/agent-notes/replies/{reply.id}/image" if reply.image_sha256 else None,
         "strokes_url": f"/v1/agent-notes/replies/{reply.id}/strokes" if reply.strokes_sha256 else None,
         "stroke_count": reply.stroke_count,
         "message": reply.message,
@@ -574,7 +624,8 @@ def note_record(
         "image_height": note.image_height,
         "image_bytes": note.image_bytes,
         "image_sha256": note.image_sha256,
-        "image_url": f"/v1/agent-notes/{note.id}/image",
+        # Null for a page of words alone (TEXT_PAGES_CAPABILITY).
+        "image_url": f"/v1/agent-notes/{note.id}/image" if note.image_sha256 else None,
         "document_id": note.document_id,
         "document_filename": note.document_filename,
         "review_card_id": note.review_card_id,
@@ -614,6 +665,14 @@ def note_conversation_id(note: AgentNote) -> str | None:
     """The conversation that sent the note (``origin.conversation_id``), or None."""
     value = note.origin.get("conversation_id") if isinstance(note.origin, dict) else None
     return value if isinstance(value, str) and value else None
+
+
+def asked_conversation_id(note: AgentNote) -> str | None:
+    """For a page the user sent to one session (``origin.conversation_id``, e.g. a question about a mark of
+    that session's reading overlay): that conversation; None for other notes and for pages to any agent."""
+    if not isinstance(note.origin, dict) or note.origin.get("kind") != PHONE_PAGE_KIND:
+        return None
+    return note_conversation_id(note)
 
 
 def is_responder(listener: AgentNoteReplyListener) -> bool:
@@ -663,6 +722,9 @@ def reply_listener_covers(listener: AgentNoteReplyListener, note: AgentNote) -> 
         return True
     if is_owner(listener):
         return scope_matches(listener.scope, note)
+    if (asked := asked_conversation_id(note)) is not None:
+        # A page for one session: that conversation hears it, on whichever device it runs.
+        return listener.note_id in ("", note.id) and listener.conversation_id == asked
     if listener.device_id != note.sender_device_id or listener.note_id not in ("", note.id):
         return False
     return listener.conversation_id == "" or listener.conversation_id == note_conversation_id(note)
@@ -696,6 +758,8 @@ def covering_listeners(
         AgentNoteReplyListener.device_id == note.sender_device_id,
         AgentNoteReplyListener.note_id.startswith(OWNER_PREFIX),
     ]
+    if (asked := asked_conversation_id(note)) is not None:
+        conditions.append(AgentNoteReplyListener.conversation_id == asked)
     if include_responders:
         conditions.append(AgentNoteReplyListener.note_id == RESPONDER_NOTE_ID)
     rows = session.scalars(
@@ -1027,6 +1091,17 @@ def wakeable(
     return None
 
 
+def wakeable_anywhere(wakers: list[AgentNoteWaker], conversation_id: str | None) -> tuple[AgentNoteWaker, dict] | None:
+    """The waker (of any device) that can wake this conversation, and its session record: a page sent to one
+    session comes from the phone, not from that session's device."""
+    if not conversation_id:
+        return None
+    for row in wakers:
+        if (record := waker_session(row, conversation_id)) is not None:
+            return row, record
+    return None
+
+
 def fallback_waker(wakers: list[AgentNoteWaker]) -> tuple[AgentNoteWaker, dict] | None:
     """The waker of the fallback session (the one that answers what has no other home), and that session."""
     for row in wakers:
@@ -1077,6 +1152,14 @@ def arrival_coverage(
     if choice is None:
         entries = [coverer_entry(row) for row in covering_listeners(session, note, now)]
         own = wakeable(wakers, note.sender_device_id, note_conversation_id(note))
+        if own is None:
+            # A session that sent the note through another device is still its own: a Claude Code session on
+            # the Mac that used the claude.ai connector (sender "connector"), woken by the Mac's waker. Before,
+            # its topic's owner was woken instead (28 Nov 2026).
+            own = wakeable_anywhere(wakers, note_conversation_id(note))
+        if own is None and (asked := asked_conversation_id(note)) is not None:
+            # A page for one session counts as that session's own, before topic owners.
+            own = wakeable_anywhere(wakers, asked)
         if own is not None:
             targets.append(("sender", own, None))
         owners = session.scalars(
@@ -1462,12 +1545,12 @@ class AgentNoteReplyRecord(BaseModel):
     note_id: str
     device_id: str
     created_at: str
-    media_type: str
-    image_width: int
-    image_height: int
-    image_bytes: int
-    image_sha256: str
-    image_url: str
+    media_type: str | None
+    image_width: int | None
+    image_height: int | None
+    image_bytes: int | None
+    image_sha256: str | None
+    image_url: str | None
     strokes_url: str | None
     stroke_count: int
     message: str | None
@@ -1488,12 +1571,12 @@ class AgentNoteRecord(BaseModel):
     sender_device_id: str
     title: str
     message: str | None
-    media_type: str
-    image_width: int
-    image_height: int
-    image_bytes: int
-    image_sha256: str
-    image_url: str
+    media_type: str | None
+    image_width: int | None
+    image_height: int | None
+    image_bytes: int | None
+    image_sha256: str | None
+    image_url: str | None
     document_id: str | None
     document_filename: str | None
     review_card_id: str | None
@@ -1767,7 +1850,10 @@ CREATE_NOTE_BODY = {
                                 "href": {
                                     "type": "string",
                                     "maxLength": MAX_LINK_HREF_CHARACTERS,
-                                    "description": "https://…, http://… or thoughts-pdf-link:<Library filename>.pdf?page=<0-based>.",
+                                    "description": "https://…, http://…, thoughts-pdf-link:<Library filename>.pdf"
+                                    "?page=<0-based>, optionally with &x=<pt>&y=<pt>&rect=<x0>,<y0>,<x1>,<y1> "
+                                    "(PDF points from the bottom left of the page's crop box), or a reading "
+                                    "overlay's open_url (thoughts://open/document?document_id=…&overlay=…).",
                                 },
                                 "label": {"type": "string", "maxLength": MAX_LINK_LABEL_CHARACTERS},
                             },
@@ -2013,6 +2099,11 @@ class AgentNoteService:
         self._stop_wakes: set[asyncio.Task] = set()
         # Called with the sender's device ID after each new note is committed (push.PushService.note_created).
         self.note_created_hooks: list[Callable[[str], None]] = []
+        # Called with {note_id, sender_device_id, origin} after each new note, and with {reply_id, note_id,
+        # device_id} after each new reply, is committed, before the request is answered (server_agents claims
+        # its items there).
+        self.note_stored_hooks: list[Callable[[dict], None]] = []
+        self.reply_stored_hooks: list[Callable[[dict], None]] = []
 
     def recheck_seconds(self) -> float:
         return DATABASE_RECHECK_SECONDS if self.listener_connected() else POLLING_RECHECK_SECONDS
@@ -2030,22 +2121,31 @@ class AgentNoteService:
         payload = parse_json_object(body)
         note_id = normalize_uuid(payload.get("note_id"), "note_id")
         title = required_title(payload)
-        message = optional_text(payload, "message", MAX_MESSAGE_CHARACTERS)
+        origin = optional_origin(payload)
+        copy_for_agent = (isinstance(origin, dict) and origin.get("kind") == PHONE_PAGE_KIND
+                          and origin.get("copy_for_agent") is True)
+        message = optional_text(payload, "message",
+                                MAX_COPY_FOR_AGENT_CHARACTERS if copy_for_agent else MAX_MESSAGE_CHARACTERS)
         document_id = optional_text(payload, "document_id", 128)
         document_filename = optional_text(payload, "document_filename", 512)
         review_card_id = optional_text(payload, "review_card_id", 128)
-        origin = optional_origin(payload)
         links = optional_links(payload)
-        if "image" not in payload:
+        page = isinstance(origin, dict) and origin.get("kind") == PHONE_PAGE_KIND
+        if "image" not in payload and not page:
             raise invalid("image is required")
-        image = decode_image(payload["image"])
+        # A page the user sends may be words alone (TEXT_PAGES_CAPABILITY): then the words are required.
+        image = decode_image(payload["image"]) if "image" in payload else None
+        if image is None and not (message or "").strip():
+            raise invalid("a page without an image needs a message")
+        if image is None and links:
+            raise invalid("links are rectangles of the image; a page without an image has none")
         content_sha256 = canonical_hash(
             {
                 "kind": "agent_note",
                 "title": title,
                 "message": message,
-                "media_type": image.media_type,
-                "image_sha256": image.sha256,
+                "media_type": image.media_type if image else None,
+                "image_sha256": image.sha256 if image else None,
                 "document_id": document_id,
                 "document_filename": document_filename,
                 "review_card_id": review_card_id,
@@ -2062,18 +2162,18 @@ class AgentNoteService:
             if review_card_id is not None:
                 card_document_id, review_question = review_card_snapshot(session, review_card_id)
                 document_id = document_id or card_document_id
-            record = self.object_store.put_bytes(session, image.content, image.media_type)
+            record = self.object_store.put_bytes(session, image.content, image.media_type) if image else None
             note = AgentNote(
                 id=note_id,
                 created_at=utc_now(),
                 sender_device_id=device_id,
                 title=title,
                 message=message,
-                media_type=image.media_type,
-                image_sha256=record.sha256,
-                image_width=image.width,
-                image_height=image.height,
-                image_bytes=len(image.content),
+                media_type=image.media_type if image else None,
+                image_sha256=record.sha256 if record else None,
+                image_width=image.width if image else None,
+                image_height=image.height if image else None,
+                image_bytes=len(image.content) if image else None,
                 document_id=document_id,
                 document_filename=document_filename,
                 review_card_id=review_card_id,
@@ -2107,8 +2207,21 @@ class AgentNoteService:
                 if existing is None:
                     raise
                 return 200, self._create_answer(session, existing)
-            self._announce_note(device_id)
+            self._stored(self.note_stored_hooks,
+                         {"note_id": note_id, "sender_device_id": device_id, "origin": origin})
+            if not (isinstance(origin, dict) and origin.get("kind") == MARK_NOTE_KIND):
+                # A mark note is in no inbox, so there is nothing to push.
+                self._announce_note(device_id)
             return 201, self._create_answer(session, note)
+
+    @staticmethod
+    def _stored(hooks: list[Callable[[dict], None]], item: dict) -> None:
+        """Tell the hooks of a committed note or reply; nothing they do fails it."""
+        for hook in hooks:
+            try:
+                hook(item)
+            except Exception:  # noqa: BLE001
+                LOG.exception("agent notes: a stored hook failed")
 
     def _announce_note(self, device_id: str) -> None:
         """A new note of ``device_id`` is committed, so it is in the other devices' inboxes now: tell the
@@ -2153,7 +2266,7 @@ class AgentNoteService:
         sent_by_me: bool | None,
         limit: int,
     ) -> dict:
-        query = select(AgentNote).where(AgentNote.deleted_at.is_(None))
+        query = select(AgentNote).where(AgentNote.deleted_at.is_(None), not_a_mark_note())
         if document_id:
             query = query.where(AgentNote.document_id == document_id)
         if review_card_id:
@@ -2213,6 +2326,8 @@ class AgentNoteService:
     def note_image(self, note_id: str) -> tuple[str, str]:
         with self.database.session_factory() as session:
             note = self._note(session, note_id)
+            if note.image_sha256 is None:
+                raise AgentNoteError("agent_note_not_found", "this note has no image")
             return note.image_sha256, note.media_type
 
     def record_receipt(self, device_id: str, note_id: str, body: bytes) -> dict:
@@ -2254,17 +2369,18 @@ class AgentNoteService:
         reply_id = normalize_uuid(payload.get("reply_id"), "reply_id")
         message = optional_text(payload, "message", MAX_MESSAGE_CHARACTERS)
         sources = optional_sources(payload)
-        if "image" not in payload:
-            raise invalid("image is required")
-        image = decode_image(payload["image"])
+        # A reply to a page without a picture may be words (or a photo) alone: there is nothing to draw on.
+        image = decode_image(payload["image"]) if "image" in payload else None
         strokes = encode_strokes(payload.get("strokes"))
         strokes_sha256 = hashlib.sha256(strokes[0]).hexdigest() if strokes else None
         photo = decode_photo(payload)
+        if image is None and strokes:
+            raise invalid("strokes are drawn on the image; a reply without an image has none")
         identity = {
             "kind": "agent_note_reply",
             "note_id": note_id,
-            "media_type": image.media_type,
-            "image_sha256": image.sha256,
+            "media_type": image.media_type if image else None,
+            "image_sha256": image.sha256 if image else None,
             "strokes_sha256": strokes_sha256,
             "message": message,
         }
@@ -2282,7 +2398,11 @@ class AgentNoteService:
             if existing is not None:
                 return 200, self._reply_answer(session, existing)
             note = self._note(session, note_id)  # a reply to a deleted note is still accepted
-            image_record = self.object_store.put_bytes(session, image.content, image.media_type)
+            if image is None and note.image_sha256 is not None:
+                raise invalid("image is required")
+            if image is None and not (message or "").strip() and photo is None:
+                raise invalid("a reply without an image needs a message or a photo")
+            image_record = self.object_store.put_bytes(session, image.content, image.media_type) if image else None
             strokes_record = (
                 self.object_store.put_bytes(session, strokes[0], "application/json") if strokes else None
             )
@@ -2291,11 +2411,11 @@ class AgentNoteService:
                 note_id=note_id,
                 device_id=device_id,
                 created_at=utc_now(),
-                media_type=image.media_type,
-                image_sha256=image_record.sha256,
-                image_width=image.width,
-                image_height=image.height,
-                image_bytes=len(image.content),
+                media_type=image.media_type if image else None,
+                image_sha256=image_record.sha256 if image_record else None,
+                image_width=image.width if image else None,
+                image_height=image.height if image else None,
+                image_bytes=len(image.content) if image else None,
                 strokes_sha256=strokes_record.sha256 if strokes_record else None,
                 stroke_count=strokes[1] if strokes else 0,
                 message=message,
@@ -2342,6 +2462,8 @@ class AgentNoteService:
                 if existing is None:
                     raise
                 return 200, self._reply_answer(session, existing)
+            self._stored(self.reply_stored_hooks,
+                         {"reply_id": reply_id, "note_id": note_id, "device_id": device_id})
             listening = listening_answer(session, note, utc_now(), choice)
             return 201, {**reply_record(reply, stored_photo), "listening": listening}
 
@@ -2459,6 +2581,8 @@ class AgentNoteService:
             if reply is None:
                 raise AgentNoteError("agent_note_not_found", "reply not found")
             if kind == "image":
+                if reply.image_sha256 is None:
+                    raise AgentNoteError("agent_note_not_found", "this reply has no image")
                 return reply.image_sha256, reply.media_type
             if kind == "photo":
                 photo = session.get(AgentNoteReplyPhoto, reply.id)
@@ -2498,6 +2622,7 @@ class AgentNoteService:
                         AgentNote.sender_device_id != device_id,
                         AgentNote.deleted_at.is_(None),
                         AgentNote.delivered_at.is_(None),
+                        not_a_mark_note(),
                         AgentNote.sequence <= highest,
                         AgentNote.created_at >= utc_now() - INBOX_UNDELIVERED_WINDOW,
                     )
@@ -2518,6 +2643,7 @@ class AgentNoteService:
                         AgentNote.sequence > after,
                         AgentNote.sender_device_id != device_id,
                         AgentNote.deleted_at.is_(None),
+                        not_a_mark_note(),
                     )
                     .order_by(AgentNote.sequence)
                     .limit(INBOX_LIMIT)
@@ -2579,7 +2705,8 @@ class AgentNoteService:
         self, after: int, device_id: str | None = None, conversation_id: str | None = None
     ) -> tuple[list[dict], int]:
         """Pages the user sent to the agents (``origin.kind`` phone_page) from any device, oldest first;
-        with ``conversation_id``, only those of the topics that conversation owns."""
+        with ``conversation_id``, only those of the topics that conversation owns and those sent to it
+        (``origin.conversation_id``)."""
         with self.database.session_factory() as session:
             query = select(AgentNote).where(
                 AgentNote.sequence > after,
@@ -2588,7 +2715,8 @@ class AgentNoteService:
             )
             if conversation_id is not None:
                 scopes = self.owner_scopes(session, device_id or "", conversation_id)
-                query = query.where(scope_condition(scopes))
+                query = query.where(or_(scope_condition(scopes),
+                                        AgentNote.origin["conversation_id"].as_string() == conversation_id))
             notes = list(session.scalars(query.order_by(AgentNote.sequence).limit(PAGE_FEED_LIMIT)))
             return note_records(session, notes), (notes[-1].sequence if notes else after)
 
@@ -3019,6 +3147,27 @@ class AgentNoteService:
                 "others": [row.path for row in rows[:-1]],
             }
 
+    def change_token(self) -> str:
+        """"<highest note sequence>.<highest reply sequence>": changes when any device adds a note or a reply."""
+        with self.database.session_factory() as session:
+            notes = session.scalar(select(func.max(AgentNote.sequence))) or 0
+            replies = session.scalar(select(func.max(AgentNoteReply.sequence))) or 0
+            return f"{notes}.{replies}"
+
+    async def wait_for_change(self, request: Request, wait_seconds: float, after: str) -> str:
+        """The change token once it differs from @after, or after wait_seconds (as long_poll)."""
+        deadline = time.monotonic() + wait_seconds
+        generation = self.broker.generation
+        token = await asyncio.to_thread(self.change_token)
+        while token == after:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self.stopping or await request.is_disconnected():
+                break
+            async with held(request):
+                generation = await self.broker.wait(generation, min(self.recheck_seconds(), remaining))
+            token = await asyncio.to_thread(self.change_token)
+        return token
+
     async def long_poll(
         self, request: Request, wait_seconds: float, page: Callable[[], tuple[list[dict], int]]
     ) -> tuple[list[dict], int]:
@@ -3169,6 +3318,27 @@ def register_agent_note_routes(
                 request, wait_seconds, lambda: service.inbox_after(device_id, start)
             )
         return JSONResponse({"notes": notes, "cursor": cursor, "server_time": rfc3339(utc_now())})
+
+    @app.get(
+        "/v1/agent-notes/changes",
+        responses=ERROR_RESPONSES,
+        description="Waits (0..30 s) until any device adds a note or a reply, then answers the new change "
+        "token. It records nothing: the caller is not an inbox listener, delivers nothing and listens for no "
+        "reply, so a desktop app can show new notes at once without making a phone look present.",
+    )
+    async def agent_note_changes(
+        request: Request,
+        after: str | None = Query(default=None, max_length=64),  # noqa: B008
+        wait: float = 0,
+        device=Depends(current_device),  # noqa: B008
+    ) -> JSONResponse:
+        await release_auth_session(device)
+        wait_seconds = max(0.0, min(float(CHANGES_MAX_WAIT), wait)) if math.isfinite(wait) else 0.0
+        if after is None:
+            token = await asyncio.to_thread(service.change_token)
+        else:
+            token = await service.wait_for_change(request, wait_seconds, after)
+        return JSONResponse({"cursor": token, "changed": after is not None and token != after})
 
     @app.get(
         "/v1/agent-notes/replies",

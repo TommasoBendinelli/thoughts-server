@@ -14,6 +14,7 @@ from test_source_review_cards import _mutation
 from thoughts_server.api import create_app
 from thoughts_server.document_deletion import retire_document_items
 from thoughts_server.models import Entity, Operation
+from real_pdf import real_pdf
 
 
 def seed_comment(client, headers, identifier, *, sequence=1, stem='manual', source=None, parent=None):
@@ -31,7 +32,7 @@ def seed_comment(client, headers, identifier, *, sequence=1, stem='manual', sour
 
 def test_library_removal_cascades_comments_replies_reviews_and_is_idempotent(settings, auth_headers, tmp_path):
     with TestClient(create_app(replace(settings, docs_root=tmp_path/'docs'))) as client:
-        digest = upload(client, auth_headers, b'%PDF-1.7\nmanual\n')
+        digest = upload(client, auth_headers, real_pdf("manual"))
         assert client.post('/v1/library/imports', headers=auth_headers,
                            json={"document_id": "047d798c-07c0-4bfb-902a-fc5b9d78a170", 'filename': 'manual.pdf', 'object_sha256': digest}).status_code == 200
         seed_comment(client, auth_headers, 'root', sequence=1)

@@ -765,7 +765,7 @@ def add_folder(value: dict, owner: str, manifest: dict) -> dict:
 
 
 def retire_source(session, store, root: Path, operation_id: str, path: str, *, materialize=True):
-    from .library_projects import SYSTEM_DEVICE
+    from .library_projects import SYSTEM_DEVICE, ensure_system_device
     from .models import SourceFile, utc_now
     from .operations import latest_device_sequence
     from .schemas import SourcePublicationMutation
@@ -773,6 +773,8 @@ def retire_source(session, store, root: Path, operation_id: str, path: str, *, m
     source = session.get(SourceFile, path)
     if source is None or source.deleted:
         return
+    # A shared Project's replica may never have had a Library-project change before its removal.
+    ensure_system_device(session)
     result = _apply_source_delete(session, store, root, SYSTEM_DEVICE, SourcePublicationMutation(
         action="delete", operation_id=str(uuid.uuid5(uuid.NAMESPACE_URL, operation_id + ":retire:" + path)),
         device_sequence=latest_device_sequence(session, SYSTEM_DEVICE) + 1, path=path,

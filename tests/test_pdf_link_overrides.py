@@ -13,6 +13,7 @@ from thoughts_server.api import create_app
 from thoughts_server.document_deletion import retire_document_items
 from thoughts_server.document_identity import register_document
 from thoughts_server.models import Entity
+from real_pdf import real_pdf
 
 SOURCE_DOCUMENT = "047d798c-07c0-4bfb-902a-fc5b9d78a170"
 TARGET_DOCUMENT = "5d1c2b7e-9a43-4f0e-8d51-2f6b3c9a7e10"
@@ -147,7 +148,7 @@ def test_invalid_link_overrides_are_rejected(client, auth_headers):
 
 def test_document_sync_carries_the_pdfs_overrides_and_removal_tombstones_them(settings, auth_headers, tmp_path):
     with TestClient(create_app(replace(settings, docs_root=tmp_path / "docs"))) as client:
-        digest = upload(client, auth_headers, b"%PDF-1.7\nmanual\n")
+        digest = upload(client, auth_headers, real_pdf("manual"))
         imported = client.post("/v1/library/imports", headers=auth_headers, json={
             "document_id": SOURCE_DOCUMENT, "filename": "manual.pdf", "object_sha256": digest})
         assert imported.status_code == 200, imported.text

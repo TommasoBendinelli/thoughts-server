@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from thoughts_server.document_identity import register_document, registered_document_id
 from thoughts_server.document_identity_migration import migrate_document_identities
 from thoughts_server.models import Base, Entity, Publication
+from real_pdf import real_pdf
 
 
 def test_retry_preserves_logical_owner_when_placement_uses_another_pdf():
@@ -218,7 +219,7 @@ def test_registration_and_publication_keep_client_identity(settings, auth_header
     from thoughts_server.api import create_app
 
     identifier = str(uuid.uuid4())
-    pdf = b"%PDF-1.7\nfixture\n"
+    pdf = real_pdf("fixture")
     digest = hashlib.sha256(pdf).hexdigest()
     with TestClient(create_app(replace(settings, docs_root=tmp_path / "docs"))) as client:
         assert (
@@ -439,3 +440,29 @@ def test_source_manifest_migration_registers_before_build_and_preserves_notes(tm
         assert note.read_text() == original
         session.commit()
         assert migrate_document_identities(session, store, root)["sources"] == result["sources"]
+
+
+def test_a_cut_off_pdf_is_refused_at_import_for_good(settings, auth_headers, tmp_path):
+    """A download that stopped part way starts like a PDF; the import opens it and refuses it with 422
+    (never 409, which reads as "try again"), so it never becomes a Library PDF (29 Nov 2026)."""
+    import hashlib
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from thoughts_server.api import create_app
+
+    whole = real_pdf("whole paper", pages=3)
+    cut = whole[: len(whole) // 2]
+    digest = hashlib.sha256(cut).hexdigest()
+    docs = tmp_path / "docs"
+    with TestClient(create_app(replace(settings, docs_root=docs))) as client:
+        assert client.post(
+            "/v1/objects", headers={**auth_headers, "X-Content-SHA256": digest}, content=cut
+        ).status_code == 200
+        refused = client.post("/v1/library/imports", headers=auth_headers, json={
+            "filename": "cut.pdf", "object_sha256": digest, "document_id": str(uuid.uuid4())})
+        assert refused.status_code == 422, refused.text
+        assert refused.json()["error_code"] == "imported_pdf_invalid"
+        assert refused.json()["detail"].startswith("Imported PDF is invalid")
+        assert not (docs / "current_pdfs/cut.pdf").exists()

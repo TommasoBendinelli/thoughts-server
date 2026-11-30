@@ -1248,3 +1248,104 @@ def test_placement_update_preserves_content_date_and_creation(client, auth_heade
         assert entity.payload["content_updated_at"] == edited["payload"]["updated_at"]
         assert entity.payload["created_at"] == first["payload"]["created_at"]
     assert client.post("/v1/operations", headers=auth_headers, json={"operations": [edited]}).status_code == 200
+
+
+def _project_pdf(client, filename: str = "manual.pdf") -> None:
+    """A PDF of a Project, as its build published it: what the anchor job needs."""
+    from thoughts_server.models import Publication
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=600, height=800)
+    stream = io.BytesIO()
+    writer.write(stream)
+    with client.app.state.database.session_factory() as session:
+        record = client.app.state.object_store.put_bytes(session, stream.getvalue(), "application/pdf")
+        session.add(Publication(filename=filename, document_id="manual-document", object_sha256=record.sha256,
+                                size_bytes=record.size_bytes, project="docs-manual"))
+        session.commit()
+
+
+def test_a_projection_without_anchor_queues_no_anchor_job(client, auth_headers):
+    """protocol/project-links.md 15: a comment copied from the other Library of a shared Project is
+    projected without an anchor job; its marker comes with the sources."""
+    from thoughts_server.logical_comments import project_logical_comment_to_origin
+
+    _project_pdf(client)
+    created = logical_operation(1, 1)
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [created]})
+    assert response.status_code == 200, response.text
+    with client.app.state.database.session_factory() as session:
+        # The Library where a comment is made anchors it.
+        assert len(list(session.scalars(select(AnnotationAnchorJob)))) == 1
+        logical = session.get(Entity, ("logical_comment", "comments", "logical-one"))
+        store = client.app.state.object_store
+        copied = OperationInput(**{**logical_operation(2, 2), "operation_id": str(uuid.uuid4())})
+        assert project_logical_comment_to_origin(session, copied, logical, store, anchor=False) is None
+        assert len(list(session.scalars(select(AnnotationAnchorJob)))) == 1
+        placement = session.get(Entity, ("annotation", "manual", "logical-one"))
+        assert placement.payload["logical_comment_id"] == "logical-one"
+        again = OperationInput(**{**logical_operation(3, 3), "operation_id": str(uuid.uuid4())})
+        assert project_logical_comment_to_origin(session, again, logical, store) is not None
+        session.rollback()
+    # A copy (shared_author, set by the link) edited by an app of the Library it was copied into is
+    # not anchored there either.
+    with client.app.state.database.session_factory() as session:
+        logical = session.get(Entity, ("logical_comment", "comments", "logical-one"))
+        logical.payload = {**logical.payload, "shared_author": {"username": "alex"}}
+        session.commit()
+    edited = logical_operation(2, 2, contents="edited in the member's Library")
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [edited]})
+    assert response.status_code == 200, response.text
+    with client.app.state.database.session_factory() as session:
+        assert len(list(session.scalars(select(AnnotationAnchorJob)))) == 1
+
+
+def test_an_origin_changes_with_a_move_or_a_shared_project_link_only(client, auth_headers):
+    """A document move changes its comments' origin; the shared Project's link copies that change into
+    the other Library (protocol/project-links.md 15). An app cannot change it."""
+    created = logical_operation(1, 1)
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [created]})
+    assert response.status_code == 200, response.text
+    moved = logical_operation(2, 2)
+    moved["payload"]["origin"] = {**moved["payload"]["origin"], "collection": "renamed", "page_index": 2}
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [moved]})
+    assert response.status_code == 409 and "origin is immutable" in response.json()["detail"]
+    with client.app.state.database.session_factory() as session:
+        with pytest.raises(ValueError, match="origin is immutable"):
+            apply_operation(session, "test-device", OperationInput(**moved),
+                            provenance="legacy-logical-comment:x")
+        session.rollback()
+        result = apply_operation(session, "test-device", OperationInput(**moved),
+                                 provenance='project-link:{"link_id":"l"}')
+        assert result.outcome == "applied"
+        session.commit()
+        logical = session.get(Entity, ("logical_comment", "comments", "logical-one"))
+        assert logical.payload["origin"]["collection"] == "renamed"
+
+
+def test_only_the_link_names_a_shared_author(client, auth_headers):
+    """shared_author is server-set (protocol/project-links.md 15): an app's value is ignored, the
+    record keeps the link's, and an app's retry stays a duplicate."""
+    created = logical_operation(1, 1)
+    created["payload"]["shared_author"] = {"username": "mallory"}
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [created]})
+    assert response.status_code == 200, response.text
+    with client.app.state.database.session_factory() as session:
+        logical = session.get(Entity, ("logical_comment", "comments", "logical-one"))
+        assert "shared_author" not in logical.payload
+        stamped = logical_operation(2, 2)
+        stamped["payload"]["shared_author"] = {"username": "alex"}
+        apply_operation(session, "test-device", OperationInput(**stamped),
+                        provenance='project-link:{"link_id":"l"}')
+        session.commit()
+    edited = logical_operation(3, 3, contents="edited by an app that does not know the field")
+    for _ in range(2):
+        response = client.post("/v1/operations", headers=auth_headers, json={"operations": [edited]})
+        assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["outcome"] == "duplicate"
+    with client.app.state.database.session_factory() as session:
+        logical = session.get(Entity, ("logical_comment", "comments", "logical-one"))
+        assert logical.payload["contents"] == "edited by an app that does not know the field"
+        assert logical.payload["shared_author"] == {"username": "alex"}
+        placement = session.get(Entity, ("annotation", "manual", "logical-one"))
+        assert placement.payload["shared_author"] == {"username": "alex"}

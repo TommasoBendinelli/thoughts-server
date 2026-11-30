@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
-"""Conservative lookup of ordinary macros in explicitly loaded local sources.
+r"""Conservative lookup of ordinary macros in explicitly loaded local sources.
 
 This is not a TeX interpreter. Conditional or unsupported definitions shadow a
 known definition with an unresolved value; unreferenced files are never searched.
+A plain definition that cannot be expanded (\DeclareRobustCommand, \def\x#1{…},
+no argument…), made outside any conditional, is kept as not expandable with its
+argument count: review placement places such a command as one box.
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ class Definition:
     text: str
     count: int
     body: tuple
+    # False: known, its argument count sure, but not expanded (placed as one box).
+    expandable: bool = True
 
 
 def macro_definitions(raw, source_id, sources, stop, initial=None):
@@ -84,6 +89,7 @@ def macro_definitions(raw, source_id, sources, stop, initial=None):
                     continue
                 macro = token[1]
                 cursor = arg[3] if arg else token.end()
+                parameters_start = cursor
                 count_arg = group(text, cursor, len(text), "[", "]")
                 count = 0
                 if count_arg:
@@ -93,9 +99,14 @@ def macro_definitions(raw, source_id, sources, stop, initial=None):
                 optional = group(text, cursor, len(text), "[", "]")
                 if optional:
                     cursor = optional[3]
+                def_count = None
                 if name in {"def", "gdef", "edef", "xdef"}:
                     brace = text.find("{", cursor)
                     cursor = brace if brace >= 0 else len(text)
+                    # Undelimited parameters #1#2…: as many arguments; anything else is unknown.
+                    parameters = re.sub(r"\s+", "", text[parameters_start:cursor])
+                    if parameters == "".join(f"#{n}" for n in range(1, len(parameters) // 2 + 1)):
+                        def_count = len(parameters) // 2
                 body = group(text, cursor, len(text))
                 value = text[body[1] : body[2]] if body else ""
                 safe = (
@@ -112,8 +123,17 @@ def macro_definitions(raw, source_id, sources, stop, initial=None):
                     r"\\(?:catcode|verb|def|gdef|edef|xdef|newcommand|renewcommand|futurelet|let)\b", value
                 )
                 safe = safe and not re.search(r"\\" + re.escape(macro) + r"(?![A-Za-z@])", value)
+                if name in {"def", "gdef", "edef", "xdef"}:
+                    arity = def_count
+                elif name == "let" or optional or not 0 <= count <= 9:
+                    arity = None
+                else:
+                    arity = count
+                plain = body and arity is not None and not (conditional or uncertain)
                 if name != "providecommand" or macro not in values:
-                    values[macro] = Definition(source, text, count, body) if safe else None
+                    values[macro] = (Definition(source, text, count, body) if safe
+                                     else Definition(source, text, arity, body, expandable=False) if plain
+                                     else None)
                 at = body[3] if body else cursor
                 continue
             if name in {"usepackage", "RequirePackage", "input", "include"}:

@@ -28,6 +28,7 @@ from thoughts_server.models import BuildJob, Device, DocumentIdentity, ObjectRec
 from thoughts_server.object_store import ObjectStore
 RETIRED_STYLE_PATH = "tools/latex/manual_style.sty"
 from thoughts_server.sources import source_render_impact, worktree_lock
+from real_pdf import real_pdf
 
 
 def captured_sources(root: Path, *paths: Path) -> list[dict]:
@@ -172,6 +173,61 @@ def test_full_rebuild_skips_unselected_documents(settings):
         assert aggregate is not None
         assert "a_a.pdf" not in {item["filename"] for item in aggregate["documents"]}
         assert session.get(Publication, "a_a.pdf") is not None
+    database.close()
+
+
+def test_full_rebuild_skips_documents_no_project_declares(settings):
+    """A PDF whose document no Project declares any more is never a build target.
+
+    27 Nov 2026: a shared Project's link brought the other Library's removal of
+    a Markdown note without retiring its PDF; every full build listed that PDF,
+    the renderer found no document for it ("target has no unique selected
+    source document") and every document's build failed. The PDF stays stored.
+    """
+    from thoughts_server import project_configuration as pc
+    from thoughts_server.library_projects import undeclared_document_filenames
+    from test_project_configuration import fixture
+
+    database = Database(settings.database_url)
+    database.create_schema()
+    store = ObjectStore(settings.object_root)
+    configuration = pc.from_legacy(*fixture())
+    declared_id = configuration["documents"][0]["document_id"]
+    removed_id, gone_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with database.session_factory() as session:
+        pdf = store.put_bytes(session, b"%PDF-retained", "application/pdf")
+        for owner, filename, source, document_id in (
+            ("docs-a", "a_a.pdf", "docs-a/tex/source/a.tex", declared_id),
+            # Removed from the Project, its folder still the Project's.
+            ("docs-a", "a_removed.pdf", "docs-a/tex/source/removed.tex", removed_id),
+            # A folder no Project has: active ownership, not this rule, leaves it out.
+            ("docs-gone", "gone_gone.pdf", "docs-gone/tex/source/gone.tex", gone_id),
+        ):
+            session.add(DocumentIdentity(document_id=document_id, filename=filename, source_path=source))
+            session.add(Publication(
+                filename=filename, document_id=document_id, object_sha256=pdf.sha256,
+                size_bytes=pdf.size_bytes, project=owner, metadata_json={"kind": "source_linked"},
+            ))
+        obj = store.put_bytes(session, json.dumps(configuration).encode(), "application/json")
+        session.add(SourceFile(
+            path=pc.manifest_path(configuration["id"]), revision=1,
+            sha256=obj.sha256, object_sha256=obj.sha256, operation_id="current-configuration", deleted=False,
+        ))
+        session.commit()
+        assert undeclared_document_filenames(session, store) == {"a_removed.pdf"}
+        targets = builds_module._build_target_filenames(session, store)
+        assert "a_removed.pdf" not in targets
+        assert "a_a.pdf" in targets
+        assert "a_removed.pdf" not in {p.filename for p in builds_module._linked_publications(session, "all", store)}
+        assert "a_removed.pdf" not in builds_module.affected_document_filenames(
+            session, "all", None, 0, None, "test-toolchain", store,
+        )
+        aggregate = builds_module._aggregate_linked_render_status(session, "test-toolchain", None, store)
+        assert aggregate is not None
+        assert "a_removed.pdf" not in {item["filename"] for item in aggregate["documents"]}
+        assert session.get(Publication, "a_removed.pdf") is not None
+        # Without a readable Project configuration nothing counts as undeclared.
+        assert undeclared_document_filenames(session, None) == set()
     database.close()
 
 
@@ -2794,7 +2850,7 @@ def test_library_import_uses_uploaded_pdf_object(tmp_path, settings):
         worktree_root=docs,
         docs_root=docs,
     )
-    content = b"%PDF-1.7\nserver import\n"
+    content = real_pdf("server import")
     digest = hashlib.sha256(content).hexdigest()
     with TestClient(create_app(production)) as local_client:
         headers = {"Authorization": "Bearer test-token"}
@@ -2845,8 +2901,8 @@ def test_library_import_rejects_filename_collision(tmp_path, settings):
     )
     existing = docs / "current_pdfs" / "collision.pdf"
     existing.parent.mkdir(parents=True, exist_ok=True)
-    existing.write_bytes(b"%PDF-existing")
-    content = b"%PDF-new"
+    existing.write_bytes(real_pdf("existing"))
+    content = real_pdf("new")
     digest = hashlib.sha256(content).hexdigest()
     with TestClient(create_app(production)) as local_client:
         headers = {"Authorization": "Bearer test-token"}
@@ -2861,7 +2917,7 @@ def test_library_import_rejects_filename_collision(tmp_path, settings):
             json={"document_id": "047d798c-07c0-4bfb-902a-fc5b9d78a170", "filename": "collision.pdf", "object_sha256": digest},
         )
         assert response.status_code == 409
-    assert existing.read_bytes() == b"%PDF-existing"
+    assert existing.read_bytes() == real_pdf("existing")
 
 
 def test_worker_recovers_interrupted_running_job(client, auth_headers, settings):
@@ -3322,6 +3378,91 @@ def test_republished_stale_shared_input_rebuilds_failed_all_build(client, auth_h
     ).json()
     assert corrected["status"] == "building", corrected
     assert corrected["build"]["id"] != failed["id"]
+
+
+def test_changed_build_inputs_mark_only_the_pdfs_they_count_for(client, auth_headers, settings):
+    """A folder's build inputs are one list for all its PDFs (every figure and page of the folder).
+
+    27 Nov 2026: one agent's new page or figure made every note of the folder out of date, and
+    each Sync rebuilt 26 PDFs. A LaTeX PDF counts only the assets it read (its recorded
+    dependencies) and the pages it carries; the others' files are no change for it.
+    """
+    database = Database(settings.database_url)
+    store = ObjectStore(settings.object_root)
+    figure_a, figure_b = "docs-concepts/tex/assets/fig-a.pdf", "docs-concepts/tex/assets/fig-b.pdf"
+    page = "docs-concepts/tex/support/html/page.html"
+
+    def register(target: str, contents: dict[str, bytes]) -> None:
+        entries = []
+        for path, content in sorted(contents.items()):
+            digest = hashlib.sha256(content).hexdigest()
+            assert client.post("/v1/objects", headers={**auth_headers, "X-Content-SHA256": digest},
+                               content=content).status_code == 200
+            entries.append({"path": path, "sha256": digest, "size_bytes": len(content),
+                            "media_type": "text/html" if path.endswith(".html") else "application/pdf",
+                            "role": "asset"})
+        response = client.post("/v1/build-input-snapshots", headers=auth_headers, json={
+            "schema_version": 3, "target": target, "project": "docs-concepts",
+            "discovery_policy": "tex-closure-v1", "entries": entries,
+        })
+        assert response.status_code == 200, response.text
+
+    with database.session_factory() as session:
+        pdf = store.put_bytes(session, b"%PDF-inputs", "application/pdf")
+        for name, figure, carried in (("a", figure_a, []), ("b", figure_b, [{"path": page, "kind": "html_attachment"}])):
+            document_id = str(uuid.uuid4())
+            session.add(DocumentIdentity(document_id=document_id, filename=f"concepts_{name}.pdf",
+                                         source_path=f"docs-concepts/tex/source/{name}.tex"))
+            session.add(Publication(
+                filename=f"concepts_{name}.pdf", document_id=document_id, object_sha256=pdf.sha256,
+                size_bytes=pdf.size_bytes, project="docs-concepts",
+                metadata_json={"kind": "source_linked", "source_resources": carried,
+                               "compiler_dependencies": {"version": 1,
+                                                         "paths": [f"docs-concepts/tex/source/{name}.tex", figure]}},
+            ))
+        session.commit()
+    folder = {figure_a: b"a1", figure_b: b"b1", page: b"<!doctype html><title>p</title>1"}
+    for target in ("concepts_a.pdf", "concepts_b.pdf"):
+        register(target, folder)
+    built = client.post("/v1/builds", headers=auth_headers, json={"target": "all", "request_id": "inputs-built"}).json()
+    with database.session_factory() as session:
+        job = session.get(BuildJob, built["id"])
+        assert set(job.progress["input_snapshot_sources"]) >= {"concepts_a.pdf", "concepts_b.pdf"}
+        job.status = "succeeded"
+        job.progress = {**job.progress, "documents": ["concepts_a.pdf", "concepts_b.pdf"]}
+        for target in ("concepts_a.pdf", "concepts_b.pdf"):
+            session.get(Publication, target).build_id = job.id
+        session.commit()
+
+    def changed() -> set[str]:
+        with database.session_factory() as session:
+            job = session.get(BuildJob, built["id"])
+            return {target for target in ("concepts_a.pdf", "concepts_b.pdf")
+                    if builds_module._build_inputs_changed(
+                        session, session.get(Publication, target), job, target,
+                        builds_module.latest_build_input_snapshot(session, target))}
+
+    assert changed() == set()
+    # The page changed: only the PDF that carries it.
+    folder[page] = b"<!doctype html><title>p</title>2"
+    for target in ("concepts_a.pdf", "concepts_b.pdf"):
+        register(target, folder)
+    assert changed() == {"concepts_b.pdf"}
+    # A's figure changed too: A, which read it, as well.
+    folder[figure_a] = b"a2"
+    for target in ("concepts_a.pdf", "concepts_b.pdf"):
+        register(target, folder)
+    assert changed() == {"concepts_a.pdf", "concepts_b.pdf"}
+    # A PDF without recorded dependencies still counts every entry.
+    with database.session_factory() as session:
+        publication = session.get(Publication, "concepts_a.pdf")
+        publication.metadata_json = {"kind": "source_linked"}
+        session.commit()
+    folder = {**folder, figure_b: b"b2"}
+    with database.session_factory() as session:
+        counts = builds_module._input_entry_counts(session.get(Publication, "concepts_a.pdf"))
+        assert counts({"path": figure_b, "role": "asset"})
+    database.close()
 
 
 def test_source_edit_marks_only_documents_that_recorded_the_file(client, auth_headers, settings):

@@ -148,8 +148,22 @@ def test_root_does_not_run_the_servers_interpreter_in_the_library_script():
     # The server's interpreter never imports from the directory it is started in.
     started = [line.strip() for line in library.splitlines()
                if '"${PYTHON}" -' in line and not line.strip().startswith("for path in")]
-    assert len(started) == 2 and all('"${PYTHON}" -P -c' in line for line in started)
+    # Three: the Library check, the sign-in check and the lookup of the server's public address.
+    assert len(started) == 3 and all('"${PYTHON}" -P -c' in line for line in started)
     assert library.count('"${SYSTEM_PYTHON}" -I') == 3
+
+
+def test_create_library_writes_an_invite_link_only_to_a_root_only_file():
+    library = (DEPLOY / "create-library.sh").read_text(encoding="utf-8")
+    uses = [line.strip() for line in library.splitlines() if "${link}" in line]
+    assert uses == [
+        "if [[ ${link} != https://*'/app/connect.html#'*'&invite='* ]]; then",
+        "(umask 077 && printf '%s\\n' \"${link}\" >\"${INVITE_FILE}.tmp\")",
+    ]
+    lines = [line.strip() for line in library.splitlines()]
+    assert lines.index('link=$(as_thoughts "${ADMIN}" --library "${NAME}" invite "${LOGIN}")') < lines.index("unset link")
+    assert 'chmod 0600 "${INVITE_FILE}.tmp"' in lines and 'chown root:root "${INVITE_FILE}.tmp"' in lines
+    assert "INVITE_FILE=/root/thoughts-library-${NAME}-invite.txt" in lines
 
 
 def test_units_start_python_modules_without_the_working_directory():

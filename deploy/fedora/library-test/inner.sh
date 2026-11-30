@@ -5,7 +5,21 @@
 # A fake production server is installed from the checkout; create-library.sh
 # then adds the Library "sam" to it, and every check below talks to the one
 # API on port 8080 with each Library's own tokens.
+#
+# --project-links: afterwards, a Project shared between two Libraries
+# (protocol/project-links.md, library-test/project_links.py).
+# --accounts: afterwards, invited people whose Libraries the server makes on PostgreSQL
+# (protocol/project-links.md 14.4, library-test/accounts.py).
 set -euo pipefail
+PROJECT_LINKS=false
+ACCOUNTS=false
+for argument in "$@"; do
+  case ${argument} in
+    --project-links) PROJECT_LINKS=true ;;
+    --accounts) ACCOUNTS=true ;;
+    *) echo "usage: $0 [--project-links] [--accounts]" >&2; exit 2 ;;
+  esac
+done
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 cd /
 
@@ -194,5 +208,15 @@ runuser -u thoughts -- bash -c 'set -a; . /etc/thoughts/server.env; set +a; /usr
 ls /srv/thoughts/backups/thoughts-lib-sam-*.dump >/dev/null || fail "no dump of sam's database"
 ls /srv/thoughts/backups/thoughts-2*.dump >/dev/null || fail "no dump of production's database"
 pass "backup.sh dumps production's and sam's databases"
+
+if [[ ${PROJECT_LINKS} == true ]]; then
+  step "Project links: a Project shared between two Libraries"
+  python3 -I /src/deploy/fedora/library-test/project_links.py || fail "project links"
+fi
+
+if [[ ${ACCOUNTS} == true ]]; then
+  step "Accounts: a Library made by accepting an invitation"
+  python3 -I /src/deploy/fedora/library-test/accounts.py || fail "accounts"
+fi
 
 printf '\nALL PASSED\n'

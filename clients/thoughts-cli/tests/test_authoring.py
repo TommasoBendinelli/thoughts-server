@@ -301,7 +301,8 @@ def test_generated_paths_inside_source_folders() -> None:
     assert authoring.owner_relative("loose.tex") == "loose.tex"
 
 
-@pytest.mark.parametrize("name", ["proposal_syntax.py", "markdown_proposals.py", "review_card_selection.py"])
+@pytest.mark.parametrize("name", ["proposal_syntax.py", "markdown_proposals.py", "review_card_selection.py",
+                                  "html_live_pages.py"])
 def test_vendored_parsers_match_the_server(name) -> None:
     """The client parses proposals with the server's own modules, copied unchanged."""
     server = ROOT / "src" / "thoughts_server" / name
