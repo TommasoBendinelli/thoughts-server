@@ -35,7 +35,7 @@ agent tools in the Fedora connector, the Mac plugin and `thoughts-cli` (§3.3). 
   "document": {
     "document_id": "c1e62ecc-2dfb-4259-97cc-e319b1186848",
     "pdf_sha256": "f4c8827551095a63ce58c6b1e2c5946014b7b3f62d0f96a780a2931f601a561e",
-    "filename": "On-Policy_Distillation_-_Thinking_Machines_Lab_78b3d25ddf95_0ea4d1da.pdf"
+    "filename": "Example_Paper_ebe6aaf90a9e.pdf"
   },
   "author": {"agent": "claude", "label": "Agent Study", "conversation_id": "<uuid>",
              "conversation_url": "https://claude.ai/code/session_…"},
@@ -58,8 +58,8 @@ agent tools in the Fedora connector, the Mac plugin and `thoughts-cli` (§3.3). 
   "revision": 1,
   "created_at": "2026-11-19T17:30:00.000Z",
   "updated_at": "2026-11-19T17:30:00.000Z",
-  "created_origin_id": "fedora-connector",
-  "origin_id": "fedora-connector",
+  "created_origin_id": "connector",
+  "origin_id": "connector",
   "deleted": false
 }
 ```
@@ -111,7 +111,7 @@ every arrival order. The user's edits are revisions too:
 
 Clients never change `anchor`s (the passage is found again at display time, §4). Writes the server
 makes itself (§3) are operations of its device `thoughts-reading-overlays` in `/v1/changes`, with the
-whole record as `payload` and `origin_id` the device that asked (e.g. `fedora-connector`); their
+whole record as `payload` and `origin_id` the device that asked (e.g. `connector`); their
 `provenance` is `reading-overlay-add:<request_id>`, `reading-overlay-replace:<request_id>` or
 `reading-overlay-delete`.
 

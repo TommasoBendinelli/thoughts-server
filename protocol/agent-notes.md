@@ -570,7 +570,7 @@ one tall page, a paper's equation), so a link may name a place in the page:
     search there): the first occurrence of the text (whitespace and hyphenation at line ends ignored,
     case kept; at most 300 characters), searched from that page on. Its rect covers the matched
     glyphs (several lines become their union on the first page of the match). For example
-    `[the table](On-Policy_Distillation_-_Thinking_Machines_Lab_78b3d25ddf95_0ea4d1da.pdf#quote=Method%20Sampling%20Reward)`.
+    `[the table](Example_Paper_ebe6aaf90a9e.pdf#quote=Method%20Sampling%20Reward)`.
   * `<Library filename>.pdf#<anchor>`: a named place as `\PdfLink` takes it (protocol/pdf-links.md:
     `page.N`, a named destination such as `equation.1`, a doc-anchor name).
   * `<Library filename>.pdf#page=N` stays the top of that page, as before (no request).

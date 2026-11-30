@@ -58,14 +58,14 @@ def client_with(api: Api, tmp_path) -> ThoughtsClient:
 def test_add_sends_the_servers_request(tmp_path):
     api = Api()
     result = client_with(api, tmp_path).run({
-        "command": "add-reading-overlay", "pdf": "On-Policy_Distillation_78b3d25ddf95_0ea4d1da", "title": "What to read",
+        "command": "add-reading-overlay", "pdf": "Example_Paper_ebe6aaf90a9e", "title": "What to read",
         "marks": MARKS, "label": "Agent Study", "conversation_id": "8f2b6c1e-6d1f-4a39-9a37-0c5f3d1b2e44"})
     assert (result["accepted"], result["state"], result["placed"]) == (True, "added", 1)
     assert result["not_placed"][0]["field"] == "to_quote" and cli.exit_code(result) == 0
     method, path, body = api.sent[0]
     assert (method, path) == ("POST", "/v1/reading-overlays")
     assert uuid.UUID(body["request_id"]).version == 4 and result["request_id"] == body["request_id"]
-    assert body == {"request_id": body["request_id"], "filename": "On-Policy_Distillation_78b3d25ddf95_0ea4d1da",
+    assert body == {"request_id": body["request_id"], "filename": "Example_Paper_ebe6aaf90a9e",
                     "title": "What to read", "summary": "",
                     "author": {"agent": "claude", "label": "Agent Study",
                                "conversation_id": "8f2b6c1e-6d1f-4a39-9a37-0c5f3d1b2e44"},
