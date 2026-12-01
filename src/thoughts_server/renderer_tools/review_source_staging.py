@@ -82,13 +82,17 @@ NON_RENDERING.update({'boldmath', 'unboldmath', 'enspace', 'specialrule'})
 TEXT_ARGUMENTS.update({'llap': (1, (0,)), 'rlap': (1, (0,)), 'clap': (1, (0,)),
                        'raisebox': (2, (1,)), 'hyperref': (1, (0,))})
 # Optional [..] arguments a command takes before its n-th argument: {name: {n: at most how many}}.
-INNER_OPTIONAL_ARGUMENTS = {'raisebox': {1: 2}}
+INNER_OPTIONAL_ARGUMENTS = {'raisebox': {1: 2}, 'colorlet': {1: 1}}
 # Commands whose text argument is only text after an optional [..]: \hyperref{url}{category}{name}{text}
 # without one has a URL first, and a marker there would corrupt it.
 TEXT_AFTER_OPTIONAL_ONLY = {'hyperref'}
 NON_RENDERING.add('rule')
 NON_RENDERING_ARGUMENTS['rule'] = 2
 NON_RENDERING_ARGUMENTS['specialrule'] = 3
+# Colour declarations print nothing: \definecolor[type]{name}{model}{spec}, \providecolor (the same) and
+# \colorlet[type]{name}[model]{colour}; a figure that defines its own colours stays placeable.
+NON_RENDERING.update({'definecolor', 'providecolor', 'colorlet'})
+NON_RENDERING_ARGUMENTS.update({'definecolor': 3, 'providecolor': 3, 'colorlet': 2})
 BOX_COMMANDS = {'includegraphics': 1, 'ref': 1, 'eqref': 1, 'pageref': 1, 'ldots': 0, 'dots': 0, 'pgfplotslegendfromname': 1, 'cite': 1, 'citep': 1, 'citet': 1, 'termSimulator': 0, 'termSimulators': 0, 'name': 0}
 XSPACE_BOX_COMMANDS = {'termSimulator', 'termSimulators', 'name'}
 GLYPH_OUTPUT_COMMANDS = XSPACE_BOX_COMMANDS | {'ref', 'eqref', 'pageref', 'ldots', 'dots', 'cite', 'citep', 'citet'}
@@ -496,7 +500,12 @@ class SourceScanner:
                         trimming = group(text, cursor, end, '(', ')')
                         if trimming:
                             cursor = trimming[3]
-                    for _ in range(NON_RENDERING_ARGUMENTS.get(name, 0)):
+                    for n in range(NON_RENDERING_ARGUMENTS.get(name, 0)):
+                        for _ in range(INNER_OPTIONAL_ARGUMENTS.get(name, {}).get(n, 0)):
+                            optional = group(text, cursor, end, '[', ']')
+                            if not optional:
+                                break
+                            cursor = optional[3]
                         g = group(text, cursor, end)
                         if not g: break
                         cursor = g[3]

@@ -491,6 +491,29 @@ def test_hyperref_without_a_label_stays_opaque():
     assert any(item["reason"] == "opaque command hyperref" for item in report["uncovered"])
 
 
+# A figure that defines its own colours, as the attention note's transformer figure did (30 Nov 2026).
+COLOURED_FIGURE = (
+    "\\begin{center}\n\\definecolor{atAttnLine}{rgb}{0.16,0.35,0.62}\n"
+    "\\colorlet{atAttnFill}{atAttnLine!12}\n\\colorlet[rgb]{atOutLine}[rgb]{black!55}\n"
+    "\\providecolor{atMlpLine}{rgb}{0.78,0.42,0.08}\n"
+    "\\fcolorbox{atAttnLine}{atAttnFill}{Attention}\n\\end{center}"
+)
+
+
+def test_card_with_colour_declarations_is_instrumented():
+    # \definecolor, \providecolor and \colorlet print nothing: they must not leave the card unavailable.
+    text = "Before.\n" + span(ALL_REDUCE, "Every token reads the others.\n\n" + COLOURED_FIGURE + "\nAfter the figure.")
+    _, report = instrument_source(text.encode())
+    assert "card:" + ALL_REDUCE + ":0" in {m["key"] for m in report["markers"]}
+    assert not report["unresolved"]
+    assert not [item for item in report["uncovered"] if item["reason"] in
+                {"opaque command definecolor", "opaque command colorlet", "opaque command providecolor"}]
+    raw = text.encode()
+    words = " ".join(raw[s["source_start"]:s["source_end"]].decode() for s in report["render_segments"])
+    # Colour names, models and values are never answer text.
+    assert not {"atAttnLine", "rgb", "0.16,0.35,0.62", "black!55", "atOutLine"} & set(words.replace("{", " ").replace("}", " ").split())
+
+
 def test_card_with_figure_link_areas_compiles_into_complete_regions(tmp_path):
     if not all(shutil.which(name) for name in ("latexmk", "pdflatex", "qpdf")):
         pytest.skip("real LaTeX toolchain required")
