@@ -18,7 +18,7 @@ the server's inbox for it, exactly as the long poll and the periodic job do.
 | Storage | model `PushRegistration` in `models.py`, migration `alembic/versions/0033_push_registrations.py` |
 | Settings | `fcm_credentials_file`, `fcm_endpoint` in `config.py` |
 | Tests | `tests/test_push.py` (a throwaway RSA key, a fake OAuth + FCM server) |
-| Phone | thoughts-android: FCM token registration, the ping handler that asks the inbox |
+| Phone | thoughts-android: FCM token registration, the ping handler that asks the inbox; Thoughts for iPhone the same (`App/Sources/Push.swift`) |
 
 ## Privacy rule
 
@@ -120,12 +120,22 @@ arrived, and a background thread of the API (one per Library) sends. The API is 
 ```json
 {"message": {"token": "<registration token>",
              "data": {"kind": "agent_notes", "at": "2026-11-14T18:00:00Z"},
-             "android": {"priority": "HIGH", "ttl": "3600s", "collapse_key": "agent_notes"}}}
+             "android": {"priority": "HIGH", "ttl": "3600s", "collapse_key": "agent_notes"},
+             "apns": {"headers": {"apns-priority": "10", "apns-push-type": "alert",
+                                  "apns-collapse-id": "agent_notes", "apns-expiration": "1794682800"},
+                      "payload": {"aps": {"alert": {"loc-key": "THOUGHTS_PUSH_AGENT_NOTES"}, "sound": "default",
+                                          "content-available": 1, "thread-id": "agent_notes"}}}}}
 ```
 
-Data only, no `notification` block. `at` is when the ping was made (UTC, seconds). A test ping has `kind`
-and `collapse_key` `"test"`. The phone treats any ping as "ask the inbox now"; it needs nothing from the
-ping itself.
+No `notification` block. `at` is when the ping was made (UTC, seconds). A test ping has `kind`,
+`collapse_key`, `apns-collapse-id` and `thread-id` `"test"` and the alert key `THOUGHTS_PUSH_TEST`. The phone
+treats any ping as "ask the inbox now"; it needs nothing from the ping itself.
+
+FCM uses `android` for an Android token and `apns` for an iPhone's. iOS does not reliably wake an app for a
+data-only push (and never one the person closed), so an iPhone gets an alert: `loc-key` names a string of
+the app, which iOS shows ("New agent note", "Push works: a test from the server"); no text of a note or of
+anything else is in the message. `content-available` lets the app ask the inbox at once when iOS allows it,
+and `apns-expiration` (`at` + 1 h) matches the Android `ttl`.
 
 ## OAuth
 

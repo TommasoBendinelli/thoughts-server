@@ -5,7 +5,9 @@
 A phone registers its FCM registration token (``PUT /v1/push/registration``). Whenever a new agent note
 becomes available, every registration except those of the device that created the note gets one data-only
 ping, ``{"kind": "agent_notes", "at": "<time>"}``: no title, id or text of any note. The phone then asks
-its inbox as it always does, so nothing about a note travels through Google.
+its inbox as it always does, so nothing about a note travels through Google. For an iPhone the same message
+carries an ``apns`` block: iOS shows a notification whose text is on the phone (a localization key), since
+it does not reliably wake an app for a data-only push.
 
 Sending never holds up the request that created the note: ``note_created`` only records the note's device,
 and one background thread per Library application sends. Notes within ``coalesce_seconds`` of the first make
@@ -60,6 +62,9 @@ ASSERTION_SECONDS = 3600
 # An access token is used until this long before it expires.
 TOKEN_MARGIN_SECONDS = 60
 MESSAGE_TTL = "3600s"
+MESSAGE_TTL_SECONDS = 3600
+# The notification an iPhone shows for each kind: keys of the app's Localizable.strings, not text.
+APNS_ALERT_KEYS = {NOTES_KIND: "THOUGHTS_PUSH_AGENT_NOTES", TEST_KIND: "THOUGHTS_PUSH_TEST"}
 MAX_TOKEN_CHARACTERS = 4096
 MAX_APP_CHARACTERS = 200
 MAX_REQUEST_BYTES = 16 * 1024
@@ -288,13 +293,38 @@ def _json(response: httpx.Response) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def apns_config(kind: str, at: str) -> dict:
+    """What an iPhone gets (FCM ignores it for Android): an alert named by a key of the app, the same data,
+    and a wake-up for the app; it expires when the Android ping does."""
+    headers = {"apns-priority": "10", "apns-push-type": "alert", "apns-collapse-id": kind}
+    try:
+        made = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except ValueError:
+        made = None
+    if made is not None:
+        headers["apns-expiration"] = str(int(made.timestamp()) + MESSAGE_TTL_SECONDS)
+    alert_key = APNS_ALERT_KEYS.get(kind, APNS_ALERT_KEYS[NOTES_KIND])
+    return {
+        "headers": headers,
+        "payload": {
+            "aps": {
+                "alert": {"loc-key": alert_key},
+                "sound": "default",
+                "content-available": 1,
+                "thread-id": kind,
+            }
+        },
+    }
+
+
 def message_body(token: str, kind: str, at: str) -> dict:
-    """The whole FCM message: data only, no notification block, nothing about any note."""
+    """The whole FCM message: data, no notification block, nothing about any note."""
     return {
         "message": {
             "token": token,
             "data": {"kind": kind, "at": at},
             "android": {"priority": "HIGH", "ttl": MESSAGE_TTL, "collapse_key": kind},
+            "apns": apns_config(kind, at),
         }
     }
 
