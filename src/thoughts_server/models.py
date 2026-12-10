@@ -370,6 +370,20 @@ class BuildInputSnapshot(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class BuildInputDeviceList(Base):
+    """A device's own build-input list for a PDF that the server completed with inputs the device lacks
+    (build_inputs.register_device_build_inputs): while the completed list is the PDF's newest, that device
+    is told its own list is current, so it does not send it again on every publication (2 Dec 2026)."""
+
+    __tablename__ = "build_input_device_lists"
+
+    target: Mapped[str] = mapped_column(String(255), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    device_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    completed_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class BuildJob(Base):
     __tablename__ = "build_jobs"
     __table_args__ = (
@@ -584,6 +598,24 @@ class AgentNoteReplyPhoto(Base):
     image_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     # Where the picture came from, e.g. the glasses' capture name (IMG_…), so a watcher that also
     # receives that capture knows it belongs to this reply.
+    capture: Mapped[str | None] = mapped_column(String(128))
+
+
+class AgentNoteReplyMorePhoto(Base):
+    """The second and later photos of a reply that carries several (``photos``: the phone's message box,
+    pictures added with +). Its first photo is an AgentNoteReplyPhoto, so a reader that knows one photo
+    per reply still finds that one."""
+
+    __tablename__ = "agent_note_reply_more_photos"
+
+    reply_id: Mapped[str] = mapped_column(ForeignKey("agent_note_replies.id"), primary_key=True)
+    # 1 for the reply's second photo, 2 for its third, ...
+    position: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    media_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    image_sha256: Mapped[str] = mapped_column(ForeignKey("objects.sha256"), nullable=False)
+    image_width: Mapped[int] = mapped_column(Integer, nullable=False)
+    image_height: Mapped[int] = mapped_column(Integer, nullable=False)
+    image_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     capture: Mapped[str | None] = mapped_column(String(128))
 
 

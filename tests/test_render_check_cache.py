@@ -205,3 +205,75 @@ def test_empty_library_render_check_is_current_without_a_build(client, auth_head
     database = Database(settings.database_url)
     with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(BuildJob)) == 0
+
+
+# A kept answer depends only on what a render check reads (7 Dec 2026: on a busy Library every feedback,
+# agent conversation or tag change made each Sync work out all 239 PDFs' statuses again, 5-6 s each time).
+
+
+def add_operation(settings, entity_type, collection="c", entity_id=None, payload=None):
+    database = Database(settings.database_url)
+    with database.session_factory() as session:
+        from sqlalchemy import func, select
+
+        from thoughts_server.models import Operation
+
+        sequence = (session.scalar(select(func.max(Operation.device_sequence)).where(Operation.device_id == "test-device")) or 0) + 1
+        session.add(Operation(
+            operation_id=str(uuid.uuid4()), device_id="test-device", device_sequence=sequence,
+            entity_type=entity_type, entity_id=entity_id or str(uuid.uuid4()), collection=collection, base_revision=0,
+            client_timestamp="2026-12-07T12:00:00Z", payload=payload or {}, outcome="applied", entity_revision=1,
+        ))
+        session.commit()
+
+
+@pytest.mark.parametrize("entity_type", ["document_feedback", "agent_conversation", "review_tag_groups", "todo"])
+def test_an_operation_no_render_check_reads_keeps_the_kept_answer(client, auth_headers, settings, monkeypatch, entity_type):
+    settled_library(client, auth_headers, settings)
+    calls = counted_checks(monkeypatch)
+    first = render_check(client, auth_headers)
+    assert first["status"] == "current"
+    add_operation(settings, entity_type)
+    assert render_check(client, auth_headers) == first
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("entity_type", ["review_event", "review_card", "comment", "logical_comment", "annotation", "proposal_event"])
+def test_an_operation_a_render_check_reads_works_the_answer_out_again(client, auth_headers, settings, monkeypatch, entity_type):
+    settled_library(client, auth_headers, settings)
+    calls = counted_checks(monkeypatch)
+    assert render_check(client, auth_headers)["status"] == "current"
+    add_operation(settings, entity_type)
+    render_check(client, auth_headers)
+    assert len(calls) == 2
+
+
+def test_a_kept_answer_is_reused_for_five_minutes_at_most(client, auth_headers, settings, monkeypatch):
+    settled_library(client, auth_headers, settings)
+    calls = counted_checks(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(api_module.time, "monotonic", lambda: clock[0])
+    assert render_check(client, auth_headers)["status"] == "current"
+    clock[0] += api_module.RENDER_CHECK_CACHE_SECONDS - 1
+    render_check(client, auth_headers)
+    assert len(calls) == 1
+    clock[0] += 2
+    render_check(client, auth_headers)
+    assert len(calls) == 2
+
+
+def test_every_operation_type_the_render_code_reads_is_in_the_render_fingerprint():
+    # A type the render check starts reading must also change the fingerprint of its kept answer.
+    import re
+    from pathlib import Path
+
+    from thoughts_server import builds, proposal_history
+    from thoughts_server.change_keys import RENDER_ENTITY_TYPES
+
+    assert set(builds.REVIEW_SNAPSHOT_ENTITY_TYPES) <= set(RENDER_ENTITY_TYPES)
+    assert {"source", proposal_history.EVENT_TYPE} <= set(RENDER_ENTITY_TYPES)
+    text = Path(builds.__file__).read_text()
+    read = set(re.findall(r'Operation\.entity_type\s*==\s*"([a-z_]+)"', text))
+    for group in re.findall(r'Operation\.entity_type\.in_\(\(([^)]*)\)\)', text):
+        read |= set(re.findall(r'"([a-z_]+)"', group))
+    assert read <= set(RENDER_ENTITY_TYPES), read - set(RENDER_ENTITY_TYPES)

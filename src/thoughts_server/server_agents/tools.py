@@ -607,7 +607,7 @@ def get_note(arguments: dict, context: ToolContext) -> ToolResult:
             f"Reply {number} ({reply.get('reply_id')}, {reply.get('created_at')}): "
             + (f"“{reply['message']}”" if reply.get("message") else "no words")
             + (f", {reply.get('stroke_count')} stroke(s) drawn" if reply.get("stroke_count") else "")
-            + (", with a photo" if reply.get("photo") else "")
+            + photos_phrase(reply)
             + (f". Sources the person allows: {REPLY_SOURCES.get(sources, sources)}" if sources else "")
         )
         if images == "all" or (images == "newest" and number == len(replies)):
@@ -615,14 +615,30 @@ def get_note(arguments: dict, context: ToolContext) -> ToolResult:
             if block is not None:
                 content.append({"type": "text", "text": f"Reply {number} as the person drew on the note:"})
                 content.append(block)
-            if reply.get("photo"):
-                block = image_block(context, f"/v1/agent-notes/replies/{reply['reply_id']}/photo")
+            photos = reply_photo_urls(reply)
+            for place, url in enumerate(photos, 1):
+                block = image_block(context, url)
                 if block is not None:
-                    content.append({"type": "text", "text": f"The photo sent with reply {number}:"})
+                    label = (f"The photo sent with reply {number}:" if len(photos) == 1
+                             else f"Photo {place} of {len(photos)} sent with reply {number}:")
+                    content.append({"type": "text", "text": label})
                     content.append(block)
     if not replies and not page:
         lines.append("No reply yet.")
     return ToolResult([{"type": "text", "text": "\n".join(lines)}, *content])
+
+
+def reply_photo_urls(reply: dict) -> list[str]:
+    """The addresses of a reply's photos in order: its photos list, or its one photo from before lists."""
+    listed = [photo.get("url") for photo in reply.get("photos") or [] if isinstance(photo, dict)]
+    if listed and all(isinstance(url, str) for url in listed):
+        return listed
+    return [f"/v1/agent-notes/replies/{reply['reply_id']}/photo"] if reply.get("photo") else []
+
+
+def photos_phrase(reply: dict) -> str:
+    count = len(reply_photo_urls(reply))
+    return "" if count == 0 else ", with a photo" if count == 1 else f", with {count} photos"
 
 
 # --- writing ------------------------------------------------------------------------------------------------

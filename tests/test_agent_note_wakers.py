@@ -156,6 +156,7 @@ def test_a_waker_registers_its_sessions_and_beats(client):
         ("laptop", {"sessions": [session_record(last_active_at="yesterday")]}),
         ("laptop", {"sessions": [], "fallback": {"title": "no id"}}),
         ("laptop", {"sessions": [], "fallback_after_seconds": "eight hours"}),
+        ("server", {"sessions": [], "new_sessions": "yes"}),
     ],
 )
 def test_waker_registrations_are_checked(client, machine, body):
@@ -252,6 +253,35 @@ def test_a_listening_session_that_no_waker_wakes_hears_the_reply_by_itself(clien
     record = handling(client, reply["reply_id"])
     assert entry_summary(record) == [("test-device", SESSION, "sender", None, None)]
     assert "wake_target" not in record  # nobody is woken: the session listens
+    age_reply_listeners(client, 120)
+    assert handling(client, reply["reply_id"])["wake_target"]["conversation_id"] == FALLBACK_SESSION
+
+
+def test_a_listener_for_all_notes_does_not_keep_the_notes_session_from_being_woken(client):
+    # A watcher for every note of the device (no conversation), left running with nobody reading it, listened
+    # before the note's own session; the session was never woken for two replies (7 Dec 2026).
+    register(client)
+    register_fallback(client)
+    listen(client, AGENT, None)
+    note = send_note(client, AGENT, origin={"conversation_id": SESSION})
+    assert listening(client, note["note_id"])["wake"]["conversation_id"] == SESSION
+    reply = post_reply(client, note["note_id"], reply_body()).json()
+    record = handling(client, reply["reply_id"])
+    assert entry_summary(record) == [
+        ("test-device", None, "sender", None, None),
+        ("test-device", SESSION, "sender", True, "laptop"),
+    ]
+    target = record["wake_target"]
+    assert (target["role"], target["machine"], target["conversation_id"]) == ("sender", "laptop", SESSION)
+    assert claim(client, reply["reply_id"], AGENT, conversation_id=SESSION).status_code in (200, 201)
+
+
+def test_a_listener_for_all_notes_still_hears_what_no_session_is_woken_for(client):
+    register_fallback(client)
+    listen(client, AGENT, None)
+    note = send_note(client, AGENT, origin={"conversation_id": SESSION})
+    reply = post_reply(client, note["note_id"], reply_body()).json()
+    assert "wake_target" not in handling(client, reply["reply_id"])  # it listens: the study session is not woken
     age_reply_listeners(client, 120)
     assert handling(client, reply["reply_id"])["wake_target"]["conversation_id"] == FALLBACK_SESSION
 
@@ -443,6 +473,46 @@ def test_with_nobody_else_the_fallback_session_is_woken(client):
     assert taken.status_code == 201
     age_waker(client, "server", 600)
     assert listening(client, note["note_id"])["wake"]["state"] == "waker_offline"
+
+
+def test_without_a_fallback_it_can_wake_a_new_study_session_starts(client):
+    # The fallback session was gone (its process killed) while the waker still named it, so pages went to
+    # a session nobody could wake (8 Dec 2026). A waker that cannot wake its fallback names none and says
+    # it starts a new study session instead; the wake target says so before anything is sent.
+    register(
+        client,
+        "server",
+        SERVER,
+        sessions=[session_record(FALLBACK_SESSION, "Study desk", state="closed", wakeable=False)],
+        new_sessions=True,
+    )
+    wakers = client.get("/v1/agent-notes/wakers", headers=PHONE).json()["wakers"]
+    assert [(w["machine"], w["fallback"], w["new_sessions"]) for w in wakers] == [("server", None, True)]
+    note = send_note(client, AGENT, origin={"conversation_id": SESSION})
+    wake = listening(client, note["note_id"])["wake"]
+    assert wake["new_session"] is True and wake["role"] == "responder" and wake["machine"] == "server"
+    assert wake["conversation_id"] is None and wake["state"] == "will_be_woken"
+    reply = post_reply(client, note["note_id"], reply_body()).json()
+    handling = client.get(f"/v1/agent-notes/handling/{reply['reply_id']}", headers=SERVER).json()
+    assert handling["wake_target"]["new_session"] is True
+    # The new session claims it as the responder once it runs.
+    taken = client.post(
+        f"/v1/agent-notes/handling/{reply['reply_id']}/claim",
+        headers=SERVER,
+        json={"responder": True, "conversation_id": OTHER_SESSION},
+    )
+    assert taken.status_code == 201
+    # Once a fallback it can wake is named again, that session answers as before.
+    register_fallback(client)
+    later = send_note(client, AGENT, origin={"conversation_id": SESSION})
+    wake = listening(client, later["note_id"])["wake"]
+    assert wake["new_session"] is False and wake["conversation_id"] == FALLBACK_SESSION
+
+
+def test_without_a_fallback_or_a_new_session_waker_nobody_is_named(client):
+    register(client, "server", SERVER, sessions=[session_record(FALLBACK_SESSION, "Study desk", wakeable=False)])
+    note = send_note(client, AGENT, origin={"conversation_id": SESSION})
+    assert "wake" not in listening(client, note["note_id"])
 
 
 # --- the user's choice ------------------------------------------------------------------------------------

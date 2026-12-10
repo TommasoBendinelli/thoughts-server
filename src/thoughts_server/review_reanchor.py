@@ -555,8 +555,11 @@ def _source_card_relocation(
     Also returns the card's source anchor in the new PDF. That is its saved anchor
     when the same passage is now rendered by another document. When the user cut
     the markers out of the old document's sources and pasted them into another
-    source of the same Project, the card follows its markers there, verified
-    against the new PDF's source snapshot, as it does within one document.
+    source, in the same Project or another one, the card follows its markers there,
+    verified against the new PDF's source snapshot, as it does within one document
+    (4 Dec 2026: before, a hand cut and paste into another Project left the card
+    behind, and only a move pair took it along). ``moved_cards`` (the cards a move
+    pair carries) no longer changes the outcome; it is kept for the callers.
     """
     previous_filename = str(primary.get("pdf_stem") or "") + ".pdf"
     previous = manifests.get(previous_filename)
@@ -578,12 +581,8 @@ def _source_card_relocation(
     source_anchor = primary.get("source_anchor")
     if not _matches_client_source_anchor(source_anchor, anchors):
         projects = projects or {}
-        project = _document_project(filename, manifests, projects)
-        # A card leaves its Project by following markers only when a move pair the user
-        # decides as one carries them (protocol/agent-proposals.md section 12).
-        from .default_folder_segment import same_location
-        if not project or (card_id not in moved_cards
-                           and not same_location(project, _document_project(previous_filename, manifests, projects))):
+        # The new PDF must belong to a Project; any Project, since only its markers moved there.
+        if not _document_project(filename, manifests, projects):
             return None
         if manifests[filename][1].get("pdf", {}).get("pdf_sha256") != sha256:
             return None

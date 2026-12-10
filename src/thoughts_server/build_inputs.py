@@ -295,7 +295,34 @@ def register_device_build_inputs(
     except (BuildInputError, ValueError):
         session.rollback()
         return newest(record.sha256)
+    remember_device_list(session, request.target, device_id, record.sha256, complete.sha256)
     return newest(complete.sha256)
+
+
+def remember_device_list(session: Session, target: str, device_id: str, device_sha256: str, completed_sha256: str) -> None:
+    """Pairs the device's own list with the list the server completed it to ([BuildInputDeviceList])."""
+    from .models import BuildInputDeviceList, utc_now
+
+    row = session.get(BuildInputDeviceList, (target, device_id))
+    if row is None:
+        row = BuildInputDeviceList(target=target, device_id=device_id)
+        session.add(row)
+    row.device_sha256 = device_sha256
+    row.completed_sha256 = completed_sha256
+    row.updated_at = utc_now()
+
+
+def device_lists(session: Session, device_id: str | None, newest: dict[str, str]) -> dict[str, str]:
+    """For each PDF whose newest list (``newest``: target -> sha256) is the server's completion of this device's
+    own list: that own list's sha256. The device is told its own list is current there, as the POST that made
+    the completion answered it, so it does not send the same list again on every publication."""
+    if not device_id or not newest:
+        return {}
+    from .models import BuildInputDeviceList
+
+    rows = session.scalars(select(BuildInputDeviceList).where(BuildInputDeviceList.device_id == device_id)).all()
+    return {row.target: row.device_sha256 for row in rows
+            if newest.get(row.target) == row.completed_sha256 and row.device_sha256 != row.completed_sha256}
 
 
 def latest_build_input_snapshot(session: Session, target: str) -> BuildInputSnapshot | None:
@@ -307,7 +334,27 @@ def latest_build_input_snapshot(session: Session, target: str) -> BuildInputSnap
     )
 
 
-def latest_build_input_identities(session: Session) -> dict[str, dict]:
+def latest_build_input_snapshot_for_device(session: Session, target: str, device_id: str | None) -> BuildInputSnapshot | None:
+    """The newest list of the PDF, or, where that is the server's completion of this device's own list
+    ([device_lists]), the device's own list."""
+    latest = latest_build_input_snapshot(session, target)
+    if latest is None:
+        return None
+    own = device_lists(session, device_id, {target: latest.sha256}).get(target)
+    return (session.get(BuildInputSnapshot, own) if own else None) or latest
+
+
+def latest_build_input_identities(session: Session, device_id: str | None = None) -> dict[str, dict]:
+    """Each PDF's newest list identity; for ``device_id``, its own list where the newest is the server's completion
+    of it ([device_lists])."""
+    identities = _latest_build_input_identities(session)
+    own = device_lists(session, device_id, {target: identity["sha256"] for target, identity in identities.items()})
+    for target, sha256 in own.items():
+        identities[target] = {**identities[target], "sha256": sha256}
+    return identities
+
+
+def _latest_build_input_identities(session: Session) -> dict[str, dict]:
     ranked = select(
         BuildInputSnapshot.target, BuildInputSnapshot.sha256, BuildInputSnapshot.project,
         func.row_number().over(partition_by=BuildInputSnapshot.target,

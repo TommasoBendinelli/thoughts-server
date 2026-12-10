@@ -159,6 +159,27 @@ class ReviewTagMergePayload(BaseModel):
         return self
 
 
+class ReviewTagRange(BaseModel):
+    """A number row (review_tag_ranges_v1): any whole number from min to max, recorded as the tag
+    "<number><unit>" (e.g. "37%"), instead of a slider's named steps."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min: int = Field(ge=-1_000_000, le=1_000_000)
+    max: int = Field(ge=-1_000_000, le=1_000_000)
+    unit: str | None = Field(default=None, max_length=8)
+
+    @model_validator(mode="after")
+    def valid_range(self) -> ReviewTagRange:
+        if self.max <= self.min:
+            raise ValueError("a range's max must be above its min")
+        if self.max - self.min > 10_000:
+            raise ValueError("a range holds at most 10000 numbers")
+        if self.unit is not None and (not self.unit.strip() or any(c.isdigit() for c in self.unit) or self.unit != self.unit.strip()):
+            raise ValueError("a range's unit must be a short label without digits or surrounding spaces")
+        return self
+
+
 class ReviewTagGroup(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -177,6 +198,13 @@ class ReviewTagGroup(BaseModel):
     # "before_and_after" = asked before (a prediction) and again after; absent = after the answer.
     # Omitted by older clients; the stored payload keeps it exactly as sent.
     phase: Literal["before", "before_and_after"] | None = None
+    # Optional card kind (review_tag_card_kinds_v1): the group is asked only on knowledge cards or
+    # only on project cards (review_card_kinds_v1); absent = on every card. Omitted by older
+    # clients, which ask it on every card; the stored payload keeps it exactly as sent.
+    card_kind: Literal["knowledge", "project"] | None = None
+    # Optional number row (review_tag_ranges_v1): a whole number from min to max instead of steps; a group
+    # with a range has no scale. Omitted by older clients, which do not show it.
+    range: ReviewTagRange | None = None
 
     @model_validator(mode="after")
     def valid_group(self) -> ReviewTagGroup:
@@ -201,6 +229,8 @@ class ReviewTagGroup(BaseModel):
                 raise ValueError(f"scale steps must be tags of their group; not in tags: {missing[:5]}")
         if self.section is not None and not self.section.strip():
             raise ValueError("a group's section must not be blank")
+        if self.range is not None and self.scale is not None:
+            raise ValueError("a group is a slider (scale) or a number row (range), not both")
         return self
 
 

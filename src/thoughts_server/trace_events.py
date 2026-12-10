@@ -12,7 +12,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
 
-from sqlalchemy import Engine, delete, select, text
+from sqlalchemy import Engine, delete, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .models import BuildJob, TraceBuildLink, TraceEvent, TraceStream, utc_now
@@ -151,29 +152,51 @@ def append_trace_event(
     )
     if existing is not None:
         return existing
-    stream.last_sequence += 1
     now = _utc(occurred_at)
-    event = TraceEvent(
-        trace_id=trace_id,
-        sequence=stream.last_sequence,
-        event_key=event_key,
-        occurred_at=now,
-        component=component,
-        phase=phase,
-        state=state,
-        target=target or stream.target,
-        build_id=build_id,
-        message=message,
-        completed=completed,
-        total=total,
-        unit=unit,
-        bytes_completed=bytes_completed,
-        bytes_total=bytes_total,
-        error_code=error_code,
-        details_json=details,
-        terminal=terminal,
-    )
-    session.add(event)
+    # Another process may write to the same trace at the same moment (the build worker's progress and
+    # the API's own events): the next number is read from the events themselves, and a number another
+    # writer took meanwhile is taken again rather than failing what is being traced (1 Dec 2026: a
+    # duplicate (trace_id, sequence) failed a whole build).
+    for attempt in range(5):
+        highest = session.scalar(select(func.max(TraceEvent.sequence)).where(TraceEvent.trace_id == trace_id)) or 0
+        stream.last_sequence = max(stream.last_sequence or 0, highest) + 1
+        event = TraceEvent(
+            trace_id=trace_id,
+            sequence=stream.last_sequence,
+            event_key=event_key,
+            occurred_at=now,
+            component=component,
+            phase=phase,
+            state=state,
+            target=target or stream.target,
+            build_id=build_id,
+            message=message,
+            completed=completed,
+            total=total,
+            unit=unit,
+            bytes_completed=bytes_completed,
+            bytes_total=bytes_total,
+            error_code=error_code,
+            details_json=details,
+            terminal=terminal,
+        )
+        savepoint = session.begin_nested()
+        try:
+            session.add(event)
+            session.flush()
+        except IntegrityError:
+            savepoint.rollback()
+            existing = session.scalar(
+                select(TraceEvent).where(TraceEvent.trace_id == trace_id, TraceEvent.event_key == event_key)
+            )
+            if existing is not None:
+                return existing
+            if attempt == 4:
+                raise
+            stream = ensure_trace_stream(session, trace_id, owner_device_id, target)
+            continue
+        savepoint.commit()
+        break
     stream.server_state = state
     stream.updated_at = now
     if terminal:

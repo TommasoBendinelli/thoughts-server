@@ -111,6 +111,10 @@ def server_main() -> None:
 
     # The API serves every Library; THOUGHTS_LIBRARY only selects one for workers and tools.
     settings = Settings.base_from_env()
+    # Memory freed after large answers goes back to the system every few minutes (memory_report).
+    from . import memory_report
+
+    memory_report.start_trimming()
     run_server(create_server_app(settings), server_options(settings))
 
 

@@ -235,3 +235,49 @@ def test_invalid_phases_are_rejected(client, auth_headers):
         groups = [{"group_id": "f", "name": "Feeling", "tags": ["Meh"], "phase": phase}]
         response = client.post("/v1/operations", headers=auth_headers, json={"operations": [groups_operation(1, groups)]})
         assert response.status_code == 422, (phase, response.text)
+
+
+def test_card_kind_groups_round_trip_unchanged_and_are_advertised(client, auth_headers):
+    assert "review_tag_card_kinds_v1" in client.get("/v1/health").json()["capabilities"]
+    groups = [{"group_id": "c", "name": "Confidence", "tags": ["Blank", "Sure"], "scale": ["Blank", "Sure"], "phase": "before",
+               "card_kind": "knowledge"},
+              {"group_id": "d", "name": "Completion", "tags": ["Not started", "Done"], "scale": ["Not started", "Done"], "phase": "before",
+               "card_kind": "project"},
+              {"group_id": "u", "name": "Understanding", "tags": ["Partly"], "card_kind": None},
+              {"group_id": "f", "name": "Feeling", "tags": ["Good"]}]
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [groups_operation(1, groups)]})
+    assert response.status_code == 200, response.text
+    projections = client.get("/v1/projections", headers=auth_headers).json()["projections"]
+    stored = [row for row in projections if row["entity_type"] == "review_tag_groups"]
+    assert stored[0]["payload"]["groups"] == groups
+
+
+def test_invalid_card_kinds_are_rejected(client, auth_headers):
+    for kind in ("", "Project", "projects", "both", 1, ["project"]):
+        groups = [{"group_id": "d", "name": "Completion", "tags": ["Done"], "card_kind": kind}]
+        response = client.post("/v1/operations", headers=auth_headers, json={"operations": [groups_operation(1, groups)]})
+        assert response.status_code == 422, (kind, response.text)
+
+
+def test_range_groups_round_trip_unchanged_and_are_advertised(client, auth_headers):
+    assert "review_tag_ranges_v1" in client.get("/v1/health").json()["capabilities"]
+    groups = [{"group_id": "c", "name": "Completion", "tags": [], "range": {"min": 0, "max": 100, "unit": "%"},
+               "phase": "before", "card_kind": "project"},
+              {"group_id": "g", "name": "Goal", "tags": [], "phase": "before", "card_kind": "project"},
+              {"group_id": "h", "name": "Hours", "tags": [], "range": {"min": 0, "max": 24}}]
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [groups_operation(1, groups)]})
+    assert response.status_code == 200, response.text
+    projections = client.get("/v1/projections", headers=auth_headers).json()["projections"]
+    stored = [row for row in projections if row["entity_type"] == "review_tag_groups"]
+    assert stored[0]["payload"]["groups"] == groups
+
+
+def test_invalid_ranges_are_rejected(client, auth_headers):
+    for value in ({"min": 5, "max": 5}, {"min": 0}, {"min": 0, "max": 100, "unit": "1%"}, {"min": 0, "max": 100, "unit": " %"},
+                  {"min": 0, "max": 100000}, {"min": 0, "max": 10, "step": 2}, {"min": 0.5, "max": 10}, "0-100"):
+        groups = [{"group_id": "c", "name": "Completion", "tags": [], "range": value}]
+        response = client.post("/v1/operations", headers=auth_headers, json={"operations": [groups_operation(1, groups)]})
+        assert response.status_code == 422, (value, response.text)
+    both = [{"group_id": "c", "name": "Completion", "tags": ["a"], "scale": ["a"], "range": {"min": 0, "max": 10}}]
+    response = client.post("/v1/operations", headers=auth_headers, json={"operations": [groups_operation(1, both)]})
+    assert response.status_code == 422, response.text

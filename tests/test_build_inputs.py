@@ -631,6 +631,63 @@ def test_a_device_that_has_not_downloaded_the_inputs_does_not_empty_the_list(cli
     assert newest() == []
 
 
+def test_a_device_is_told_its_own_list_is_current_where_the_server_completed_it(client, auth_headers, settings):
+    """2 Dec 2026: a computer with only a Project's text files sent the same list again for 55 PDFs on every
+    publication (about a minute per accepted proposal): the server completed it with the inputs the sources
+    name, and told the computer the completed list was current. Now that computer is told its own list is
+    current while the completion is the PDF's newest; builds and other devices still get the completion."""
+    from thoughts_server.build_inputs import latest_build_input_snapshot
+
+    _add_publications(settings, ("notes.pdf", "docs-notes"))
+    _set_source(settings, "docs-notes/markdown/source/notes.md", "# Notes\n\n![Plot](figures/plot-a.png)\n")
+    content = b"\x89PNG plot-a.png"
+    digest = hashlib.sha256(content).hexdigest()
+    uploaded = client.post("/v1/objects", headers={**auth_headers, "X-Content-SHA256": digest, "Content-Type": "image/png"},
+                           content=content)
+    assert uploaded.status_code == 200, uploaded.text
+    figure = {"path": "docs-notes/markdown/source/figures/plot-a.png", "sha256": digest, "size_bytes": len(content),
+              "media_type": "image/png", "role": "asset"}
+    other = {"Authorization": "Bearer second-token"}
+
+    def register(headers, entries):
+        response = client.post("/v1/build-input-snapshots", headers=headers, json={
+            "schema_version": 3, "target": "notes.pdf", "project": "docs-notes", "discovery_policy": "source-closure-v2",
+            "entries": entries})
+        assert response.status_code == 200, response.text
+        return response.json()["sha256"]
+
+    def told(headers) -> tuple[str, str, list]:
+        identities = client.get("/v1/build-input-snapshots/latest-identities", headers=headers)
+        latest = client.get("/v1/build-input-snapshots/latest", headers=headers, params={"target": "notes.pdf"})
+        assert identities.status_code == 200 and latest.status_code == 200, (identities.text, latest.text)
+        return identities.json()["notes.pdf"]["sha256"], latest.json()["sha256"], latest.json()["entries"]
+
+    def newest() -> str:
+        database = Database(settings.database_url)
+        with database.session_factory() as session:
+            sha256 = latest_build_input_snapshot(session, "notes.pdf").sha256
+        database.close()
+        return sha256
+
+    full = register(other, [figure])
+    # The device without the figure: its list is completed for builds, and it is told its own list is current.
+    own = register(auth_headers, [])
+    assert own != full and newest() == full
+    assert told(auth_headers) == (own, own, [])
+    assert told(other)[:2] == (full, full)
+    # Sent again: nothing changes, and the answer stays.
+    assert register(auth_headers, []) == own
+    assert newest() == full and told(auth_headers)[:2] == (own, own)
+    # Once another list is the newest, the device is told that one again.
+    _set_source(settings, "docs-notes/markdown/source/notes.md", "# Notes\n\nNo figure now.\n")
+    register(other, [])
+    assert told(auth_headers)[:2] == (own, own)  # the same list as the device's own: the newest is its own
+    figure_b = {**figure, "path": "docs-notes/markdown/source/figures/plot-b.png"}
+    _set_source(settings, "docs-notes/markdown/source/notes.md", "# Notes\n\n![Plot](figures/plot-b.png)\n")
+    changed = register(other, [figure_b])
+    assert told(auth_headers)[:2] == (changed, changed)
+
+
 def test_pages_a_pdf_does_not_carry_are_not_added_back(client, auth_headers, settings, monkeypatch):
     """30 Nov 2026: the Mac lists only the HTML pages a PDF carries, and the server added the folder's other
     pages back because other notes name them. The newest list never matched the Mac's, so the Mac sent

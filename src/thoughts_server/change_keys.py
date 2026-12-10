@@ -59,6 +59,22 @@ from .models import (
 )
 
 # library_projects.TYPE / RECEIPT (not imported: that module is heavy and imports this layer's users).
+# The operation types a render check reads (builds.REVIEW_SNAPSHOT_ENTITY_TYPES, sources, proposal events):
+# only these can change its answer. Feedback, agent conversations, tag groups and the like cannot, and on
+# a busy Library they were most operations, each forcing every PDF's status to be worked out again
+# (7 Dec 2026: 5-6 s per Sync, every 30 s). tests/test_render_check_cache.py keeps it in step with builds.
+RENDER_ENTITY_TYPES = (
+    "source",
+    "annotation",
+    "comment",
+    "logical_comment",
+    "review_correspondence_review",
+    "resolution",
+    "review_card",
+    "review_event",
+    "review_exclusion",
+    "proposal_event",
+)
 PROJECT_RECORD_TYPE = "library_project"
 PROJECT_RECEIPT_TYPE = "library_project_receipt"
 BUILD_STATUSES = ("queued", "running", "succeeded", "attention", "failed", "cancelled")
@@ -91,11 +107,15 @@ def _text_digest(dialect: str, column):
     return func.md5(text_value) if dialect == "postgresql" else text_value
 
 
-@lru_cache(maxsize=4)
-def _statements(dialect: str) -> tuple:
-    """The fingerprint's reads, built once per dialect: every poll runs them."""
+@lru_cache(maxsize=8)
+def _statements(dialect: str, render: bool = False) -> tuple:
+    """The fingerprint's reads, built once per dialect: every poll runs them. ``render``: the newest
+    operation of a type a render check reads (RENDER_ENTITY_TYPES) instead of the newest of all."""
+    latest = select(func.max(Operation.server_sequence))
+    if render:
+        latest = latest.where(Operation.entity_type.in_(RENDER_ENTITY_TYPES))
     aggregates = select(
-        select(func.max(Operation.server_sequence)).scalar_subquery(),
+        latest.scalar_subquery(),
         select(RenderFrontier.source_frontier).where(RenderFrontier.target == "all").scalar_subquery(),
         select(RenderFrontier.render_frontier).where(RenderFrontier.target == "all").scalar_subquery(),
         select(func.count(BuildInputSnapshot.sha256)).scalar_subquery(),
@@ -156,7 +176,16 @@ def _statements(dialect: str) -> tuple:
 
 
 def library_state(session: Session) -> LibraryState:
-    statements = _statements(session.get_bind().dialect.name)
+    return _state(session, _statements(session.get_bind().dialect.name))
+
+
+def render_state(session: Session) -> LibraryState:
+    """The fingerprint of what a render check reads: as ``library_state``, but its operations part is the
+    newest operation of a RENDER_ENTITY_TYPES type, so an operation no render check reads changes nothing."""
+    return _state(session, _statements(session.get_bind().dialect.name, True))
+
+
+def _state(session: Session, statements: tuple) -> LibraryState:
     # Plain tuples: their repr, which the digest is made of, is far cheaper than a Row's.
     aggregates, publications, identities, readings, projects, build_totals, active_builds = (
         [tuple(row) for row in session.execute(statement)] for statement in statements

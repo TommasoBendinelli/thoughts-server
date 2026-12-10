@@ -171,6 +171,32 @@ def test_stale_annotation_pdf_is_explicitly_rejected(library):
     assert session.get(Entity, ('library_project_receipt','library',request['operation_id'])) is None
 
 
+def test_annotation_without_a_pdf_version_moves_with_the_pdf(library):
+    # Legacy imports (a PDF's doc-anchor: highlights among them) recorded no version: "0" * 64.
+    session, store, root = library
+    _, request = setup_move(library)
+    unknown = '0' * 64
+    seed_logical(library, 'anchor', 'b.pdf', unknown, 0)
+    result = mutate(*library, request)
+    projects = {p['id']: p for p in result['projects']}
+    assert [d['filename'] for d in projects['new:destination']['documents']] == ['b.pdf']
+    comment = session.get(Entity, ('logical_comment', 'comments', 'anchor'))
+    assert not comment.deleted and comment.payload['project'] == 'new:destination'
+    origin = comment.payload['origin']
+    assert (origin['collection'], origin['page_index'], origin['pdf_sha256']) == ('b', 0, unknown)
+    annotation = session.get(Entity, ('annotation', 'b', 'anchor'))
+    assert not annotation.deleted and annotation.payload['pdf_sha256'] == unknown
+
+
+def test_annotation_without_a_pdf_version_off_the_pdf_pages_is_rejected(library):
+    session, store, root = library
+    _, request = setup_move(library)
+    seed_logical(library, 'lost', 'b.pdf', '0' * 64, 3)
+    with pytest.raises(ValueError, match='no PDF version'):
+        mutate(*library, request)
+    assert session.get(Entity, ('library_project_receipt','library',request['operation_id'])) is None
+
+
 def test_legacy_annotations_and_replies_keep_identity_and_content(library):
     session, store, root = library
     original, request = setup_move(library)

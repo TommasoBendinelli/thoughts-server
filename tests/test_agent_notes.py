@@ -1026,6 +1026,135 @@ def test_migration_0027_creates_and_drops_the_reply_photo_table(tmp_path, monkey
         engine.dispose()
 
 
+# --- several photos per reply (agent_note_reply_photo_lists_v1) -------------------------------------
+
+
+def test_health_advertises_reply_photo_lists(client):
+    assert "agent_note_reply_photo_lists_v1" in client.get("/v1/health").json()["capabilities"]
+
+
+def test_a_reply_carries_several_photos_in_order(client, auth_headers):
+    """The phone's message box (8 Dec 2026): pictures added with + go with the reply as separate photos.
+    The first is also "photo", where readers of one photo per reply find it."""
+    note = send_note(client, auth_headers)
+    contents = [jpeg_bytes(64, 48), jpeg_bytes(40, 60), jpeg_bytes(30, 30)]
+    captures = ["PHONE_20261208_160000", "IMG_20261208_160100_123_ab12", None]
+    body = reply_body(
+        message="Three pictures",
+        photos=[
+            {**image(content, "image/jpeg"), **({"capture": capture} if capture else {})}
+            for content, capture in zip(contents, captures, strict=True)
+        ],
+    )
+    created = post_reply(client, note["note_id"], body)
+    assert created.status_code == 201, created.text
+    reply_id = created.json()["reply_id"]
+    photos = created.json()["photos"]
+    assert [photo["url"] for photo in photos] == [
+        f"/v1/agent-notes/replies/{reply_id}/photo",
+        f"/v1/agent-notes/replies/{reply_id}/photos/1",
+        f"/v1/agent-notes/replies/{reply_id}/photos/2",
+    ]
+    assert [(photo["width"], photo["height"], photo["capture"]) for photo in photos] == [
+        (64, 48, captures[0]), (40, 60, captures[1]), (30, 30, None)
+    ]
+    assert created.json()["photo"] == photos[0]
+    for index, content in enumerate(contents):
+        for url in [photos[index]["url"], f"/v1/agent-notes/replies/{reply_id}/photos/{index}"]:
+            downloaded = client.get(url, headers=auth_headers)
+            assert downloaded.status_code == 200 and downloaded.content == content
+    assert_error(client.get(f"/v1/agent-notes/replies/{reply_id}/photos/3", headers=auth_headers),
+                 404, "agent_note_not_found")
+
+    # The same photos everywhere the reply appears: the sender's feed, the note, the list.
+    assert reply_feed(client, auth_headers)["replies"][0]["photos"] == photos
+    one = client.get(f"/v1/agent-notes/{note['note_id']}", headers=PHONE).json()
+    assert one["replies"][0]["photos"] == photos
+    listed = client.get("/v1/agent-notes", headers=PHONE).json()["notes"][0]
+    assert listed["replies"][0]["photos"] == photos
+
+    # An identical retry answers with the stored reply; other photos under the same reply_id conflict.
+    retry = post_reply(client, note["note_id"], body)
+    assert retry.status_code == 200 and retry.json()["photos"] == photos
+    fewer = {**body, "photos": body["photos"][:2]}
+    assert_error(post_reply(client, note["note_id"], fewer), 409, "agent_note_conflict")
+    reordered = {**body, "photos": [body["photos"][1], body["photos"][0], body["photos"][2]]}
+    assert_error(post_reply(client, note["note_id"], reordered), 409, "agent_note_conflict")
+
+
+def test_one_photo_in_a_list_is_the_same_reply_as_one_photo(client, auth_headers):
+    note = send_note(client, auth_headers)
+    photo = {**image(jpeg_bytes(64, 48), "image/jpeg"), "capture": "IMG_one"}
+    first = post_reply(client, note["note_id"], reply_body(photo=photo))
+    assert first.status_code == 201, first.text
+    assert first.json()["photos"] == [first.json()["photo"]]
+    body = {key: value for key, value in reply_body(photos=[photo]).items()}
+    body["reply_id"] = first.json()["reply_id"]
+    again = post_reply(client, note["note_id"], body)
+    assert again.status_code == 200 and again.json()["photo"] == first.json()["photo"]
+    # Without photos the list is empty.
+    plain = post_reply(client, note["note_id"], reply_body())
+    assert plain.json()["photo"] is None and plain.json()["photos"] == []
+
+
+@pytest.mark.parametrize(
+    ("photos_value", "detail"),
+    [
+        ("not a list", "photos must be a list"),
+        ([{"media_type": "image/jpeg"}], "photos[0].data_base64"),
+        ([{"media_type": "image/gif", "data_base64": "AAAA"}], "photos[0].media_type"),
+    ],
+)
+def test_reply_photo_lists_are_checked(client, auth_headers, photos_value, detail):
+    note = send_note(client, auth_headers)
+    response = post_reply(client, note["note_id"], reply_body(photos=photos_value))
+    assert response.status_code in (400, 415, 422), response.text
+    assert detail in response.json()["detail"]
+
+
+def test_a_reply_carries_at_most_eight_photos_and_not_photo_and_photos(client, auth_headers):
+    note = send_note(client, auth_headers)
+    one = image(jpeg_bytes(8, 8), "image/jpeg")
+    too_many = post_reply(client, note["note_id"], reply_body(photos=[one] * 9))
+    assert too_many.status_code == 400 and "at most 8 photos" in too_many.json()["detail"]
+    both = post_reply(client, note["note_id"], reply_body(photo=one, photos=[one]))
+    assert both.status_code == 400 and "not both" in both.json()["detail"]
+    eight = post_reply(client, note["note_id"], reply_body(photos=[one] * 8))
+    assert eight.status_code == 201, eight.text
+    assert len(eight.json()["photos"]) == 8
+
+
+REPLY_MORE_PHOTOS = "agent_note_reply_more_photos"
+
+
+def test_migration_0045_creates_and_drops_the_more_photos_table(tmp_path, monkeypatch):
+    url = f"sqlite:///{tmp_path / 'migrated.db'}"
+    monkeypatch.setenv("THOUGHTS_DATABASE_URL", url)
+    engine = sa.create_engine(url)
+    try:
+        Base.metadata.create_all(
+            engine,
+            tables=[table for table in Base.metadata.sorted_tables if table.name != REPLY_MORE_PHOTOS],
+        )
+        config = alembic_config(url)
+        command.stamp(config, "0044_build_input_device_lists")
+        command.upgrade(config, "0045_reply_more_photos")
+        inspector = sa.inspect(engine)
+        migrated = {column["name"] for column in inspector.get_columns(REPLY_MORE_PHOTOS)}
+        assert migrated == set(Base.metadata.tables[REPLY_MORE_PHOTOS].columns.keys())
+        primary_key = inspector.get_pk_constraint(REPLY_MORE_PHOTOS)["constrained_columns"]
+        assert primary_key == ["reply_id", "position"]
+        command.downgrade(config, "0044_build_input_device_lists")
+        assert REPLY_MORE_PHOTOS not in set(sa.inspect(engine).get_table_names())
+        Base.metadata.create_all(engine)
+        command.upgrade(config, "0045_reply_more_photos")
+        with engine.connect() as connection:
+            version = connection.scalar(sa.text("select version_num from alembic_version"))
+            assert version == "0045_reply_more_photos"
+    finally:
+        engine.dispose()
+
+
 # --- links ---------------------------------------------------------------------------------
 
 PRIMER = "Sample_primer__example.org__0123456789ab_01234567.pdf"

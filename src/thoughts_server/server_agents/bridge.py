@@ -48,6 +48,7 @@ ALLOWED = [
         ("GET", f"/v1/agent-notes/{UUID}/image"),
         ("GET", r"/v1/agent-notes/replies/[A-Za-z0-9_-]{1,128}/image"),
         ("GET", r"/v1/agent-notes/replies/[A-Za-z0-9_-]{1,128}/photo"),
+        ("GET", r"/v1/agent-notes/replies/[A-Za-z0-9_-]{1,128}/photos/[0-9]{1,2}"),
         ("GET", r"/v1/agent-notes/rules"),
         ("GET", r"/v1/mental-model"),
         ("POST", r"/v1/agent-notes"),

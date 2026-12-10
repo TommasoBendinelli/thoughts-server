@@ -12,6 +12,9 @@ User=thoughts
 Group=thoughts
 WorkingDirectory=/srv/thoughts/app
 EnvironmentFile=/etc/thoughts/server.env
+# Two allocator arenas instead of eight per core: memory freed by the API's many threads stays in fewer
+# places and goes back to the system (memory_report.start_trimming); the process held 1.1-1.5 GB before.
+Environment=MALLOC_ARENA_MAX=2
 ExecStartPre=/srv/thoughts/venv/bin/alembic -c /srv/thoughts/app/alembic.ini upgrade head
 # Every further Library (THOUGHTS_LIBRARIES_FILE) gets the same schema before the API serves it.
 ExecStartPre=/srv/thoughts/venv/bin/thoughts-admin upgrade-library-databases --alembic-config /srv/thoughts/app/alembic.ini

@@ -1115,3 +1115,21 @@ def test_the_bridge_lets_thoughts_cli_create_cards_only():
     check("GET", "/v1/sources/docs-x/tex/source/a.tex?revision=2")
     with pytest.raises(BridgeRefused):
         check("POST", "/v1/library/projects", {"action": "remove_document"})
+
+
+def test_a_server_agent_sees_every_photo_of_a_reply():
+    """A reply with several photos (agent_note_reply_photo_lists_v1) shows them all, in order; one from before
+    photos lists shows its one photo."""
+    from thoughts_server.server_agents.tools import photos_phrase, reply_photo_urls
+
+    several = {"reply_id": "r1", "photo": {"url": "/v1/agent-notes/replies/r1/photo"}, "photos": [
+        {"url": "/v1/agent-notes/replies/r1/photo"}, {"url": "/v1/agent-notes/replies/r1/photos/1"}]}
+    assert reply_photo_urls(several) == [
+        "/v1/agent-notes/replies/r1/photo", "/v1/agent-notes/replies/r1/photos/1"
+    ]
+    assert photos_phrase(several) == ", with 2 photos"
+    older = {"reply_id": "r2", "photo": {"url": "/v1/agent-notes/replies/r2/photo"}}
+    assert reply_photo_urls(older) == ["/v1/agent-notes/replies/r2/photo"]
+    assert photos_phrase(older) == ", with a photo"
+    assert reply_photo_urls({"reply_id": "r3", "photo": None, "photos": []}) == []
+    assert photos_phrase({"reply_id": "r3"}) == ""

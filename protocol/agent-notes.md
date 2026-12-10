@@ -131,6 +131,8 @@ query parameter FastAPI's 422. Health advertises the capability `agent_notes_v1`
 `agent_note_listening_v1` for "Who hears a reply" (endpoint 11, `listen`/`conversation_id` on
 endpoint 8, `reply_listening` and `listening` in the answers of endpoints 1 and 7), and
 `agent_note_reply_photos_v1` for "Reply photos" (`photo` on endpoint 7 and in reply records),
+`agent_note_reply_photo_lists_v1` for several "Reply photos" (`photos` on endpoint 7 and in reply
+records, `GET /v1/agent-notes/replies/{reply_id}/photos/{position}`),
 `agent_note_reply_sources_v1` for "Reply sources" (`sources` on endpoint 7 and in reply records),
 `agent_note_links_v1` for "Links" (`links` on endpoint 1 and in note records), and
 `agent_note_responder_v1` for "One responder" (`responder` on endpoint 8, endpoint 12, `responder`
@@ -173,6 +175,7 @@ before parsing.
   "strokes_url": "/v1/agent-notes/replies/<id>/strokes" (or null), "stroke_count": 7, "message": "...",
   "photo": null | {"url": "/v1/agent-notes/replies/<id>/photo", "media_type": "image/jpeg",
             "width": 3264, "height": 2448, "bytes": 1234567, "sha256": "...", "capture": "IMG_..."},
+  "photos": [<the same photo records, in order; the first is photo, the others at .../photos/1, 2, ...>],
   "sources": null | "none" | "linked_pdf" | "library" | "library_and_mental_model"
 }
 ```
@@ -210,7 +213,7 @@ before parsing.
    first time stamp wins; `opened` also sets `delivered_*` if unset. Returns the note.
 7. `POST /v1/agent-notes/{note_id}/replies` — `{"reply_id", "image": {"media_type",
    "data_base64"}, "strokes"?: <stroke document>, "message"?, "photo"?: {"media_type",
-   "data_base64", "capture"?}, "sources"?: "none" | "linked_pdf" | "library" |
+   "data_base64", "capture"?}, "photos"?: [<photo objects, at most 8>], "sources"?: "none" | "linked_pdf" | "library" |
    "library_and_mental_model" | null}`. `201` with the reply,
    `200` on an identical retry. A reply to a deleted note is still accepted. Any other `sources`
    (another string, or not a string) is `422` `invalid_reply_sources` ("Reply sources").
@@ -227,7 +230,9 @@ before parsing.
    with `listen=true` the caller listens for all of them. It cannot be combined with `note_id` or
    a non-blank `conversation_id` (400 `invalid_agent_note`).
 9. `GET /v1/agent-notes/replies/{reply_id}/image`, `GET /v1/agent-notes/replies/{reply_id}/strokes`,
-   `GET /v1/agent-notes/replies/{reply_id}/photo` (404 when the reply has none).
+   `GET /v1/agent-notes/replies/{reply_id}/photo` (404 when the reply has none),
+   `GET /v1/agent-notes/replies/{reply_id}/photos/{position}` (0 is the first photo; 404 when the
+   reply has no such photo).
 10. `DELETE /v1/agent-notes/{note_id}` — soft delete; `204`. Any device may delete.
 11. `GET /v1/agent-notes/{note_id}/listening` — `{"note_id", "state": "listening" |
     "not_listening" | "unknown", "listeners": [{"device_id", "conversation_id", "note_id",
@@ -397,8 +402,9 @@ when a reply or a page is theirs, so a session needs no running watcher to answe
 (endpoint 20) with the sessions it can wake: running ones (it messages them) and closed ones it may resume. A
 waker is live while it beat within 2 minutes (or three of its own `heartbeat_seconds`). One waker may name a
 `fallback` session: the one that answers what has no other home (for example a standing session on the
-server). It also polls
-the reply feed as the responder, as the one responder did.
+server). It also polls the reply feed as the responder, as the one responder did. A waker names a fallback only while it can wake it;
+when its fallback session is gone (ended, its process killed) it names none and sends `"new_sessions": true`
+instead: it starts a new study session for the next item with no other home, which is then its fallback.
 
 * **Coverage at arrival.** Besides the live listeners, `covered_by` lists the sessions a waker of the right
   device can wake: the note's own session (`origin.conversation_id`, registered by a waker of the note's sender
@@ -411,7 +417,9 @@ the reply feed as the responder, as the one responder did.
   "conversation_id", "title", "session_state", "owner_id", "label", "waker_live", "fallback_at"}`. An entry that
   only listens (no waker wakes it) covers it by itself, so there is no `wake_target`. An entry whose waker stays
   offline past its fallback time, or handed the item over, is passed by. With nobody left, or the responder
-  chosen, it is the fallback session (`role: responder`), when a waker names one. A waker acts only on a
+  chosen, it is the fallback session (`role: responder`), when a waker names one; when none does, a waker with
+  `new_sessions` gets it with `"new_session": true` and `conversation_id` null: that waker starts a new study
+  session and claims the item for it as the responder. Every other target has `"new_session": false`. A waker acts only on a
   `wake_target` of its own machine and device: it claims the item for that session (endpoint 14 with its
   `conversation_id`), then wakes it; the session's own claim later answers `200` (already its own).
 * **The responder waits.** A responder's claim waits (`agent_note_covered`, `retry_after`) for a woken entry for
@@ -504,6 +512,16 @@ glasses' capture `IMG_<time>_<suffix>`. The glasses also deliver every capture t
 archive, so a watcher that answers glasses captures must leave a capture alone when a reply names
 it in `photo.capture`: that reply's agent answers it. The photo is part of the reply's identity: a
 retry with another photo (or without it) under the same `reply_id` is a conflict.
+
+With `agent_note_reply_photo_lists_v1` a reply may carry several photos instead, as `photos`: a list
+of at most 8 objects shaped as `photo` (the phone's message box, where pictures are added with +;
+8 Dec 2026). A reply sends `photo` or `photos`, not both (400 `invalid_agent_note`). Every reply
+record lists its photos in `photos` (empty for none), in the order sent; the first is also `photo`,
+at `.../photo`, so readers of one photo per reply still find it, and the others are at
+`.../photos/1`, `.../photos/2`, and so on (`.../photos/0` is the first too). One photo sent in
+`photos` is the same reply as that photo sent as `photo`. The photos and their order are part of the
+reply's identity. A watcher of glasses captures leaves alone every capture a reply names in any of
+its photos.
 
 ### Reply sources
 

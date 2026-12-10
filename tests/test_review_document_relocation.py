@@ -285,7 +285,8 @@ def test_card_follows_markers_pasted_into_another_documents_source(
     client, settings, trigger, problem, monkeypatch,
 ):
     """Markers cut from one document's source and pasted into another document's
-    source of the same Project move the card there, keeping its identity and history."""
+    source, of the same Project or of another one (since 4 Dec 2026), move the card there,
+    keeping its identity and history."""
     _render_free_fingerprints(monkeypatch)
     card_id, _ = _seed_card_and_publication(client, settings)
     store = ObjectStore(settings.object_root)
@@ -344,7 +345,7 @@ def test_card_follows_markers_pasted_into_another_documents_source(
         assert _events(session) == before_events
         assert card.payload["initial_due_at"] == before["initial_due_at"]
         assert card.payload["primary"]["question"] == before["primary"]["question"]
-        if problem is not None:
+        if problem not in (None, "other_project"):
             # A copy stays where it was; anything uncertain is not guessed.
             assert card.payload["primary"]["pdf_stem"] == "paper"
             if problem == "copied":
@@ -374,9 +375,10 @@ def test_card_follows_markers_pasted_into_another_documents_source(
 
 
 @pytest.mark.parametrize("paired", [True, False])
-def test_card_follows_a_move_pair_into_another_project(client, settings, paired, monkeypatch):
-    """protocol/agent-proposals.md section 12: markers moved by a move pair the user decides as
-    one take the card into another Project; markers cut and pasted by hand do not."""
+def test_card_follows_its_markers_into_another_project(client, settings, paired, monkeypatch):
+    """Markers moved into another Project take the card along, by a move pair the user decides as one
+    (protocol/agent-proposals.md section 12) or cut and pasted by hand (4 Dec 2026: before, a hand cut
+    and paste left the card behind, and repairing it took several rounds of proposals)."""
     _render_free_fingerprints(monkeypatch)
     card_id, _ = _seed_card_and_publication(client, settings)
     store = ObjectStore(settings.object_root)
@@ -409,8 +411,7 @@ def test_card_follows_a_move_pair_into_another_project(client, settings, paired,
         for filename, sha256, manifest in (("paper.pdf", old_sha, old_manifest), ("concepts.pdf", new_sha, new_manifest)):
             project_review_anchors_for_publication(session, filename, sha256, manifest, store=store)
         card = session.get(Entity, ("review_card", "cards", card_id))
-        assert card.payload["primary"]["pdf_stem"] == ("concepts" if paired else "paper")
-        if paired:
-            assert card.payload["primary"]["source_anchor"]["segments"][0]["source_file"] == MANUAL
-            assert card.payload["reanchor"]["state"] == "succeeded"
+        assert card.payload["primary"]["pdf_stem"] == "concepts"
+        assert card.payload["primary"]["source_anchor"]["segments"][0]["source_file"] == MANUAL
+        assert card.payload["reanchor"]["state"] == "succeeded"
         session.commit()

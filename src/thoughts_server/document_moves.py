@@ -14,6 +14,8 @@ from sqlalchemy import select, update
 from .models import AnnotationAnchorJob, BuildJob, Device, Entity, Publication, ReviewReanchorJob, SourceFile, utc_now
 
 DEVICE = "thoughts-document-moves"
+# What a comment that recorded no PDF version carries instead of one (logical_comments, the apps).
+UNKNOWN_PDF_SHA256 = "0" * 64
 
 
 def _json_source(session, store, root, path, default):
@@ -54,13 +56,17 @@ def _placement_map(placement, mappings, *, zero=False):
 
 def _relocate(value, offset, publication, *, zero=False):
     result = copy.deepcopy(value)
-    result.update(pdf_sha256=publication.object_sha256, pdf_document_id=publication.document_id)
+    # A placement that recorded no PDF version keeps saying so: the move does not verify it.
+    unknown = (value.get("pdf_sha256") or value.get("annotation_pdf_sha256")) == UNKNOWN_PDF_SHA256
+    result.update(pdf_document_id=publication.document_id)
+    if not unknown:
+        result["pdf_sha256"] = publication.object_sha256
     for key in ("collection", "pdf_stem"):
         if key in result:
             result[key] = Path(publication.filename).stem
     if "pdf_filename" in result:
         result["pdf_filename"] = publication.filename
-    if "annotation_pdf_sha256" in result:
+    if "annotation_pdf_sha256" in result and not unknown:
         result["annotation_pdf_sha256"] = publication.object_sha256
     for key in ("page", "page_index"):
         if isinstance(result.get(key), int):
@@ -155,6 +161,16 @@ def _move_mappings(session, store, entities, mappings, publication):
     target_source = "third_party/" + publication.filename
     for (stem, digest), placements in historical.items():
         filename = filenames[stem]
+        if filename == publication.filename and digest == UNKNOWN_PDF_SHA256:
+            # No version was recorded, so none is older. The standalone PDF keeps its name and
+            # page numbers, so such a placement moves as it is, still without a version (_relocate).
+            own = next(m for m in mappings if m["filename"] == filename)
+            mapping = {**own, "sha256": digest}
+            if not all(_placement_map(p, [mapping]) is not None for p in placements):
+                raise ValueError(f"An annotation on {filename} has no PDF version and is not on one of its "
+                                 "pages. Resolve its placement before moving the document")
+            extended.append(mapping)
+            continue
         segments = None
         if filename != publication.filename:
             for artifact in sorted(references.get((stem, digest), ())):

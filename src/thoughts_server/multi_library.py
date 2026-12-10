@@ -300,6 +300,9 @@ class LibraryRouter:
         self.libraries = libraries
         self.default_library = libraries[0].library_id
         self.apps = {settings.library_id: create_app(settings) for settings in libraries}
+        # Only the server's own Library (the first) is told what the process holds in memory.
+        for library_id, app in self.apps.items():
+            app.state.server_owner = library_id == self.default_library
         self.directory = TokenDirectory(
             {settings.library_id: settings.database_url for settings in libraries}, refresh_seconds
         )
@@ -390,6 +393,7 @@ class LibraryRouter:
 
     async def _add(self, settings: Settings, create_app) -> None:
         app = create_app(settings)
+        app.state.server_owner = False
         await self._stack.enter_async_context(app.router.lifespan_context(app))
         app.state.login_elsewhere = partial(self.logins.elsewhere, settings.library_id)
         engines = self.directory.add(settings.library_id, settings.database_url)

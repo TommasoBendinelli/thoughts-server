@@ -63,6 +63,30 @@ def test_trace_event_is_transactional_ordered_and_idempotent(client):
         assert session.get(TraceStream, trace_id).last_sequence == 1
 
 
+def test_a_number_another_writer_took_is_taken_again(client):
+    # The build worker and the API write to one trace at once; their streams' last_sequence can lag
+    # the events (1 Dec 2026: a duplicate (trace_id, sequence) failed a whole build).
+    trace_id = str(uuid.uuid4())
+    factory = client.app.state.database.session_factory
+    event = dict(owner_device_id="test-device", component="renderer", phase="building", state="running")
+    with factory() as session:
+        append_trace_event(session, trace_id=trace_id, event_key="first", message="One.", **event)
+        session.commit()
+    with factory() as stale, factory() as other:
+        stream = stale.get(TraceStream, trace_id)
+        assert stream.last_sequence == 1
+        # The other writer adds number 2 and commits; the stale session's stream still says 1.
+        append_trace_event(other, trace_id=trace_id, event_key="second", message="Two.", **event)
+        other.commit()
+        third = append_trace_event(stale, trace_id=trace_id, event_key="third", message="Three.", **event)
+        stale.commit()
+        assert third.sequence == 3
+    with factory() as session:
+        rows = session.scalars(select(TraceEvent).where(TraceEvent.trace_id == trace_id).order_by(TraceEvent.sequence)).all()
+        assert [(row.sequence, row.event_key) for row in rows] == [(1, "first"), (2, "second"), (3, "third")]
+        assert session.get(TraceStream, trace_id).last_sequence == 3
+
+
 def test_trace_replay_snapshot_authorization_and_sse_last_event_id(client, auth_headers):
     trace_id = str(uuid.uuid4())
     with client.app.state.database.session_factory() as session:

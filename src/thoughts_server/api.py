@@ -46,6 +46,7 @@ from .agent_notes import COPY_FOR_AGENT_CAPABILITY as AGENT_NOTE_COPY_FOR_AGENT_
 from .reading_overlays import MARK_NOTES_CAPABILITY as READING_OVERLAY_MARK_NOTES_CAPABILITY
 from .agent_notes import LINKS_CAPABILITY as AGENT_NOTE_LINKS_CAPABILITY
 from .agent_notes import REPLY_PHOTOS_CAPABILITY as AGENT_NOTE_REPLY_PHOTOS_CAPABILITY
+from .agent_notes import REPLY_PHOTO_LISTS_CAPABILITY as AGENT_NOTE_REPLY_PHOTO_LISTS_CAPABILITY
 from .agent_notes import REPLY_SOURCES_CAPABILITY as AGENT_NOTE_REPLY_SOURCES_CAPABILITY
 from .agent_notes import CLAIMS_CAPABILITY as AGENT_NOTE_CLAIMS_CAPABILITY
 from .agent_notes import OWNERS_CAPABILITY as AGENT_NOTE_OWNERS_CAPABILITY
@@ -71,6 +72,7 @@ from .build_inputs import (
     BuildInputError,
     latest_build_input_snapshot,
     latest_build_input_identities,
+    latest_build_input_snapshot_for_device,
     register_device_build_inputs,
 )
 from .builds import (
@@ -97,7 +99,7 @@ from .server_agents.routes import register_server_agent_routes
 from .standalone_validation import (
     StandaloneValidationRecord, StandaloneValidationRequest, StandaloneValidations,
 )
-from .change_keys import KeyedAnswers, LibraryState, ObjectReads, library_state
+from .change_keys import KeyedAnswers, LibraryState, ObjectReads, library_state, render_state
 from .config import Settings
 from .database import Database
 from .library import (
@@ -143,6 +145,7 @@ from .pdf_delta import DELTA_MEDIA_TYPE
 from .operations import OperationConflict, apply_batch, latest_device_sequence, latest_sequence
 from .proposal_previews import ProposalPreviewError, ProposalPreviewTimeout, proposal_preview_record
 from .proposal_renders import dispatch_accepted_pdf_rebuilds_for_render_check
+from . import memory_report
 from .reader_plans import ReaderPlanError, ReaderPlans
 from .request_waits import BatchedLookups, DedicatedJobs, HeldRequests, ServerStopping, held, release_session
 from .sync_state_waits import CAPABILITY as SYNC_STATE_WAIT_CAPABILITY
@@ -250,6 +253,10 @@ from .trace_events import (
     trace_snapshot,
 )
 
+# A kept render-check answer is reused for at most this long even when nothing it reads changed: a
+# safety net should a writer of something it reads ever change no fingerprinted row (7 Dec 2026).
+RENDER_CHECK_CACHE_SECONDS = 300.0
+
 ANDROID_PACKAGE_NAME = "org.tbend.thoughts"
 ANDROID_SIGNING_CERT_SHA256 = (
     "7E:FC:7E:EF:05:30:C6:02:4F:FF:B4:5A:58:BB:77:0D:62:64:A2:7A:7E:D9:E3:0E:5C:34:D0:4B:49:5D:8D:42"
@@ -322,6 +329,10 @@ SERVER_CAPABILITIES = [
     "review_tag_sections_v1",
     # Tag groups may carry "phase" (asked before and/or after the answer is shown); stored and served unchanged.
     "review_tag_phases_v1",
+    # Tag groups may carry "card_kind" (asked only on knowledge or only on project cards); stored and served unchanged.
+    "review_tag_card_kinds_v1",
+    # Tag groups may carry "range" (a number row: any whole number from min to max); stored and served unchanged.
+    "review_tag_ranges_v1",
     "pdf_link_overrides_v1",
     # Liked/disliked passages of card answers (protocol/review-card-feedback.md).
     "review_card_feedback_v1",
@@ -394,6 +405,8 @@ SERVER_CAPABILITIES = [
     AGENT_NOTE_LISTENING_CAPABILITY,
     # A reply may carry a photo (POST .../replies photo, GET /v1/agent-notes/replies/{id}/photo).
     AGENT_NOTE_REPLY_PHOTOS_CAPABILITY,
+    # A reply may carry several photos (POST .../replies photos, GET .../replies/{id}/photos/{position}).
+    AGENT_NOTE_REPLY_PHOTO_LISTS_CAPABILITY,
     # A reply may say what the answering agent may ground its answer in: POST .../replies sources,
     # sources in every reply record.
     AGENT_NOTE_REPLY_SOURCES_CAPABILITY,
@@ -593,11 +606,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     plan_dependency_variants: set[tuple[bool, bool, bool]] = {(True, True, False)}
     # Only successful, settled render checks are reusable. A changed source,
     # publication, build, input snapshot or operation invalidates the decision.
-    current_render_check_cache: dict[str, tuple[tuple, dict]] = {}
+    # target -> (render_check_revision, answer, monotonic time kept); an answer is reused for at most
+    # RENDER_CHECK_CACHE_SECONDS, whatever the revision says.
+    current_render_check_cache: dict[str, tuple[tuple, dict, float]] = {}
     # Open source conflicts that still overlap with this server's merge rules, by the state
     # they were checked in (stale_conflicts): re-merged only after that state changes.
     conflict_recheck_memo: dict[str, tuple] = {}
     reader_plans = ReaderPlans()
+    # GET /v1/server/memory reports these with their sizes (memory_report).
+    memory_report.register(active_settings.library_id, {
+        "listing_answers": listing_answers,
+        "source_dependencies": source_dependency_cache,
+        "content_summaries": content_summary_cache,
+        "plan_object_facts": plan_object_facts,
+        "render_checks": current_render_check_cache,
+        "conflict_rechecks": conflict_recheck_memo,
+        "reader_plans": reader_plans,
+    })
     # Wakes trace streams and build waits: by NOTIFY from the workers on PostgreSQL,
     # and directly after commits made in this process.
     trace_event_broker = TraceEventBroker((TRACE_EVENT_CHANNEL, BUILD_STATE_CHANNEL))
@@ -697,6 +722,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 except (OSError, ValueError):
                     continue
         return warmed
+
+    def render_check_revision(session: Session, target: str) -> tuple:
+        """What a render check's answer depends on: the operations it reads (change_keys.render_state),
+        not every operation; a feedback or an agent conversation leaves a kept answer valid."""
+        return (*render_state(session).key, target, active_settings.toolchain_key)
 
     def render_state_revision(session: Session, target: str) -> tuple:
         """Return the cheap, cross-process revision for every render-state input."""
@@ -3704,22 +3734,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/v1/build-input-snapshots/latest-identities")
     def get_latest_build_input_identities(
-        _device: Device = Depends(current_device),
+        device: Device = Depends(current_device),
         session: Session = Depends(session_dependency),
     ) -> dict:
-        return latest_build_input_identities(session)
+        return latest_build_input_identities(session, device.id)
 
     @app.get("/v1/build-input-snapshots/latest", response_model=BuildInputSnapshotRecord)
     def get_latest_build_input_snapshot(
         target: str = Query(),
-        _device: Device = Depends(current_device),
+        device: Device = Depends(current_device),
         session: Session = Depends(session_dependency),
     ) -> BuildInputSnapshotRecord:
         try:
             BuildRequest.safe_target(target)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        snapshot = latest_build_input_snapshot(session, target)
+        snapshot = latest_build_input_snapshot_for_device(session, target, device.id)
         if snapshot is None:
             raise HTTPException(status_code=404, detail="Build input snapshot not found")
         return BuildInputSnapshotRecord(
@@ -4109,11 +4139,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             if timings is not None:
                 timings["accepted_pdf_rebuilds"] = flushed
-            revision = (render_state_revision(session, request.target), latest_sequence(session))
+            revision = render_check_revision(session, request.target)
             if timings is not None:
                 timings["revision_ms"] = round((time.perf_counter() - stage_started) * 1000, 3)
             cached = current_render_check_cache.get(request.target)
-            if cached is not None and cached[0] == revision:
+            if cached is not None and cached[0] == revision and time.monotonic() - cached[2] < RENDER_CHECK_CACHE_SECONDS:
                 if timings is not None:
                     timings["cache_hit"] = 1
                 return copy.deepcopy(cached[1])
@@ -4137,11 +4167,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if (
                 result.get("status") == "current"
                 and (result.get("build") is None or result["build"].get("status") == "succeeded")
-                and revision == (render_state_revision(session, request.target), latest_sequence(session))
+                and revision == render_check_revision(session, request.target)
             ):
                 if len(current_render_check_cache) >= 128:
                     current_render_check_cache.clear()
-                current_render_check_cache[request.target] = (revision, copy.deepcopy(result))
+                current_render_check_cache[request.target] = (revision, copy.deepcopy(result), time.monotonic())
             else:
                 current_render_check_cache.pop(request.target, None)
             if timings is not None:
@@ -4571,6 +4601,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await websocket.close(code=1012)
         except Exception:
             return
+
+    # What the server process holds in memory (memory_report), for the server's own Library only: the
+    # numbers name every Library the process serves.
+    app.state.server_owner = True
+
+    @app.get("/v1/server/memory", include_in_schema=False)
+    def server_memory(_device=Depends(current_device)) -> JSONResponse:  # noqa: B008
+        if not getattr(app.state, "server_owner", True):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return JSONResponse(memory_report.report())
 
     agent_notes = register_agent_note_routes(
         app, active_settings, database, object_store, current_device,

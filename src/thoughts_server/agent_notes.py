@@ -46,6 +46,7 @@ from .models import (
     AgentNoteListener,
     AgentNoteReply,
     AgentNoteReplyListener,
+    AgentNoteReplyMorePhoto,
     AgentNoteReplyPhoto,
     AgentNoteWaker,
     Entity,
@@ -61,6 +62,9 @@ CAPABILITY = "agent_notes_v1"
 LISTENING_CAPABILITY = "agent_note_listening_v1"
 # A reply may carry a photo (the phone's "Send with picture", from the glasses camera).
 REPLY_PHOTOS_CAPABILITY = "agent_note_reply_photos_v1"
+# A reply may carry several photos ("photos": the phone's message box, pictures added with +); every reply
+# record lists them in "photos", its first also in "photo".
+REPLY_PHOTO_LISTS_CAPABILITY = "agent_note_reply_photo_lists_v1"
 # A reply may say what the answering agent may ground its answer in ("Reply sources"). The server only
 # stores and returns the choice; the agents that answer follow it.
 REPLY_SOURCES_CAPABILITY = "agent_note_reply_sources_v1"
@@ -158,6 +162,8 @@ ASKED_PAGES_CAPABILITY = "agent_note_asked_pages_v1"
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 OVERLAY_LINK = re.compile(rf"thoughts://open/document\?document_id={_UUID}&overlay={_UUID}")
 MAX_CAPTURE_CHARACTERS = 128
+# Photos one reply may carry; together they stay under MAX_REQUEST_BYTES.
+MAX_REPLY_PHOTOS = 8
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -481,20 +487,40 @@ def decode_image(value: object, field: str = "image") -> Image:
     return Image(media_type=media_type, content=content, width=width, height=height)
 
 
+def decode_one_photo(value: object, field: str) -> tuple[Image, str | None]:
+    """One photo of a reply: an image, plus ``capture`` (where it came from)."""
+    photo = decode_image(value, field)
+    capture = value.get("capture")  # decode_image checked that value is an object
+    if capture is not None:
+        if not isinstance(capture, str):
+            raise invalid(f"{field}.capture must be a string")
+        capture = capture.strip() or None
+        if capture is not None and len(capture) > MAX_CAPTURE_CHARACTERS:
+            raise invalid(f"{field}.capture must be at most {MAX_CAPTURE_CHARACTERS} characters")
+    return photo, capture
+
+
 def decode_photo(payload: dict) -> tuple[Image, str | None] | None:
     """The reply's optional ``photo`` (an image, plus ``capture``: where it came from), or None."""
     value = payload.get("photo")
     if value is None:
         return None
-    photo = decode_image(value, "photo")
-    capture = value.get("capture")
-    if capture is not None:
-        if not isinstance(capture, str):
-            raise invalid("photo.capture must be a string")
-        capture = capture.strip() or None
-        if capture is not None and len(capture) > MAX_CAPTURE_CHARACTERS:
-            raise invalid(f"photo.capture must be at most {MAX_CAPTURE_CHARACTERS} characters")
-    return photo, capture
+    return decode_one_photo(value, "photo")
+
+
+def decode_photos(payload: dict) -> list[tuple[Image, str | None]]:
+    """The reply's photos, in order: ``photos`` (REPLY_PHOTO_LISTS_CAPABILITY), or the one ``photo``."""
+    values = payload.get("photos")
+    if values is None:
+        photo = decode_photo(payload)
+        return [] if photo is None else [photo]
+    if payload.get("photo") is not None:
+        raise invalid("send photo or photos, not both")
+    if not isinstance(values, list):
+        raise invalid("photos must be a list")
+    if len(values) > MAX_REPLY_PHOTOS:
+        raise invalid(f"a reply carries at most {MAX_REPLY_PHOTOS} photos")
+    return [decode_one_photo(value, f"photos[{index}]") for index, value in enumerate(values)]
 
 
 def optional_sources(payload: dict) -> str | None:
@@ -562,11 +588,17 @@ def encode_strokes(value: object) -> tuple[bytes, int] | None:
 # --- records ------------------------------------------------------------------------------
 
 
-def photo_record(photo: AgentNoteReplyPhoto | None) -> dict | None:
+ReplyPhotoRow = AgentNoteReplyPhoto | AgentNoteReplyMorePhoto
+
+
+def photo_record(photo: ReplyPhotoRow | None) -> dict | None:
     if photo is None:
         return None
+    # The first photo keeps the address it always had; the others are numbered from it.
+    position = photo.position if isinstance(photo, AgentNoteReplyMorePhoto) else 0
+    path = "photo" if position == 0 else f"photos/{position}"
     return {
-        "url": f"/v1/agent-notes/replies/{photo.reply_id}/photo",
+        "url": f"/v1/agent-notes/replies/{photo.reply_id}/{path}",
         "media_type": photo.media_type,
         "width": photo.image_width,
         "height": photo.image_height,
@@ -576,18 +608,26 @@ def photo_record(photo: AgentNoteReplyPhoto | None) -> dict | None:
     }
 
 
-def reply_photos(session: Session, reply_ids: list[str]) -> dict[str, AgentNoteReplyPhoto]:
+def reply_photos(session: Session, reply_ids: list[str]) -> dict[str, list[ReplyPhotoRow]]:
+    """Each reply's photos in order (the first, then the others by position); none for a reply without."""
     if not reply_ids:
         return {}
-    return {
-        photo.reply_id: photo
+    photos: dict[str, list[ReplyPhotoRow]] = {
+        photo.reply_id: [photo]
         for photo in session.scalars(
             select(AgentNoteReplyPhoto).where(AgentNoteReplyPhoto.reply_id.in_(reply_ids))
         )
     }
+    for more in session.scalars(
+        select(AgentNoteReplyMorePhoto)
+        .where(AgentNoteReplyMorePhoto.reply_id.in_(reply_ids))
+        .order_by(AgentNoteReplyMorePhoto.reply_id, AgentNoteReplyMorePhoto.position)
+    ):
+        photos.setdefault(more.reply_id, []).append(more)
+    return photos
 
 
-def reply_record(reply: AgentNoteReply, photo: AgentNoteReplyPhoto | None = None) -> dict:
+def reply_record(reply: AgentNoteReply, photos: list[ReplyPhotoRow] | None = None) -> dict:
     return {
         "reply_id": reply.id,
         "sequence": reply.sequence,
@@ -604,13 +644,15 @@ def reply_record(reply: AgentNoteReply, photo: AgentNoteReplyPhoto | None = None
         "strokes_url": f"/v1/agent-notes/replies/{reply.id}/strokes" if reply.strokes_sha256 else None,
         "stroke_count": reply.stroke_count,
         "message": reply.message,
-        "photo": photo_record(photo),
+        # The first photo, as before photos lists; "photos" holds them all (REPLY_PHOTO_LISTS_CAPABILITY).
+        "photo": photo_record(photos[0]) if photos else None,
+        "photos": [photo_record(photo) for photo in photos or []],
         "sources": reply.sources,
     }
 
 
 def note_record(
-    note: AgentNote, replies: list[AgentNoteReply], photos: dict[str, AgentNoteReplyPhoto] | None = None
+    note: AgentNote, replies: list[AgentNoteReply], photos: dict[str, list[ReplyPhotoRow]] | None = None
 ) -> dict:
     return {
         "note_id": note.id,
@@ -1112,6 +1154,12 @@ def fallback_waker(wakers: list[AgentNoteWaker]) -> tuple[AgentNoteWaker, dict] 
     return None
 
 
+def new_session_waker(wakers: list[AgentNoteWaker]) -> AgentNoteWaker | None:
+    """A waker that starts a new study session when it has no fallback session it can wake (``new_sessions``):
+    a page or reply with no other home then goes to a new session, never to one that cannot answer."""
+    return next((row for row in wakers if (row.info or {}).get("new_sessions") is True), None)
+
+
 def stored_waker(session: Session, entry: dict) -> AgentNoteWaker | None:
     device, machine = entry.get("device_id"), entry.get("machine")
     if not isinstance(device, str) or not isinstance(machine, str):
@@ -1268,6 +1316,26 @@ def target_record(row: AgentNoteWaker, session_id: str, title: object, role: str
         "waker_live": live,
         # While the waker is offline: when the fallback session answers instead.
         "fallback_at": None if live else rfc3339(as_utc(arrived_at) + waker_fallback_after(row)),
+        "new_session": False,
+    }
+
+
+def new_session_record(row: AgentNoteWaker, now: datetime) -> dict:
+    """``wake_target`` when no session can answer: the waker starts a new study session for the item."""
+    live = waker_live(row, now)
+    return {
+        "state": "will_be_woken" if live else "waker_offline",
+        "role": "responder",
+        "device_id": row.device_id,
+        "machine": row.machine,
+        "conversation_id": None,
+        "title": None,
+        "session_state": None,
+        "owner_id": None,
+        "label": None,
+        "waker_live": live,
+        "fallback_at": None,
+        "new_session": True,
     }
 
 
@@ -1276,10 +1344,13 @@ def wake_target(
 ) -> dict | None:
     """The session a waker wakes for an item: the first agent in covered_by (the note's own session, then
     topic owners) that still covers it, when a waker wakes it; None when that agent listens by itself. A
-    session whose waker stayed offline past its fallback time, or handed the item over, is passed by. With
-    nobody left (or the responder chosen), the fallback session, when a waker wakes one."""
+    session whose waker stayed offline past its fallback time, or handed the item over, is passed by. A
+    listener of no conversation (one for all of a device's notes) is no session: it hears the item only when
+    no session after it is woken. With nobody left (or the responder chosen), the fallback session, when a
+    waker wakes one; when no waker can wake it, a new study session that a waker starts."""
     wakers = known_wakers(session, now)
     responder_chosen = choice is not None and choice.get("role") == "responder"
+    hears_all = False
     for entry in covered_by:
         if not isinstance(entry, dict) or responder_chosen:
             continue
@@ -1292,10 +1363,19 @@ def wake_target(
                     waker, entry["conversation_id"], entry.get("title"), role, now, arrived_at, entry
                 )
         if listener_entry_live(session, entry, now) and entry.get("role") != "responder":
+            if not entry.get("conversation_id"):
+                # A watcher of every note of its device (thoughts-watch-replies without --conversation) came
+                # before the note's own session and kept it from being woken while nobody read the watcher
+                # (7 Dec 2026): the session a waker wakes answers first.
+                hears_all = True
+                continue
             return None  # it hears the item by itself
+    if hears_all:
+        return None  # no session to wake: the watcher hears it
     fallback = fallback_waker(wakers)
     if fallback is None:
-        return None
+        starter = new_session_waker(wakers)
+        return new_session_record(starter, now) if starter is not None else None
     row, chosen = fallback
     return target_record(row, chosen["session_id"], chosen.get("title"), "responder", now, arrived_at)
 
@@ -1334,6 +1414,11 @@ def parse_waker(machine: str, body: bytes) -> dict:
             raise invalid("fallback.session_id is required")
         title = short_text(fallback.get("title"), MAX_TITLE_CHARACTERS)
         info["fallback"] = {"session_id": session_id, "title": title}
+    new_sessions = payload.get("new_sessions", False)
+    if not isinstance(new_sessions, bool):
+        raise invalid("new_sessions must be true or false")
+    if new_sessions:
+        info["new_sessions"] = True
     for field, low, high in (("fallback_after_seconds", MIN_WAKE_FALLBACK_SECONDS, MAX_WAKE_FALLBACK_SECONDS),
                              ("heartbeat_seconds", 5, 600)):
         value = payload.get(field)
@@ -1395,6 +1480,7 @@ def waker_record(row: AgentNoteWaker, now: datetime) -> dict:
         "registered_at": rfc3339(row.registered_at),
         "last_seen_at": rfc3339(row.last_seen_at),
         "fallback": info.get("fallback"),
+        "new_sessions": info.get("new_sessions") is True,
         "fallback_after_seconds": int(waker_fallback_after(row).total_seconds()),
         "heartbeat_seconds": info.get("heartbeat_seconds"),
         "version": info.get("version"),
@@ -1555,6 +1641,9 @@ class AgentNoteReplyRecord(BaseModel):
     stroke_count: int
     message: str | None
     photo: AgentNoteReplyPhotoRecord | None
+    photos: list[AgentNoteReplyPhotoRecord] = Field(
+        default_factory=list, description="All the reply's photos in order; the first is also photo."
+    )
     sources: ReplySources | None = Field(description=REPLY_SOURCES_DESCRIPTION)
 
 
@@ -1624,7 +1713,8 @@ class AgentNoteWake(BaseModel):
     role: Literal["sender", "owner", "responder"]
     device_id: str
     machine: str
-    conversation_id: str
+    # None with new_session: no session can answer, so the waker starts a new study session.
+    conversation_id: str | None
     title: str | None
     # idle, busy (a running session) or closed (resumed when woken), as its waker last said.
     session_state: str | None
@@ -1632,6 +1722,7 @@ class AgentNoteWake(BaseModel):
     label: str | None
     waker_live: bool
     fallback_at: str | None
+    new_session: bool = False
 
 
 class AgentNoteReplyListening(BaseModel):
@@ -1776,6 +1867,7 @@ class AgentNoteWakerRecord(BaseModel):
     registered_at: str
     last_seen_at: str
     fallback: dict[str, Any] | None
+    new_sessions: bool = False
     fallback_after_seconds: int
     heartbeat_seconds: int | None
     version: str | None
@@ -1813,6 +1905,14 @@ IMAGE_SCHEMA = {
             "type": "string",
             "description": "Standard base64; at most 20 MiB decoded, each side <= 8192 px, <= 40 megapixels.",
         },
+    },
+}
+PHOTO_SCHEMA = {
+    **IMAGE_SCHEMA,
+    "description": "A picture sent with the reply (e.g. from the glasses camera); same limits as image.",
+    "properties": {
+        **IMAGE_SCHEMA["properties"],
+        "capture": {"type": "string", "maxLength": MAX_CAPTURE_CHARACTERS},
     },
 }
 CREATE_NOTE_BODY = {
@@ -1892,14 +1992,13 @@ CREATE_REPLY_BODY = {
                         "<= 5000 strokes, <= 200000 points.",
                     },
                     "message": {"type": "string", "maxLength": MAX_MESSAGE_CHARACTERS},
-                    "photo": {
-                        **IMAGE_SCHEMA,
-                        "description": "A picture sent with the reply (e.g. from the glasses camera); "
-                        "same limits as image.",
-                        "properties": {
-                            **IMAGE_SCHEMA["properties"],
-                            "capture": {"type": "string", "maxLength": MAX_CAPTURE_CHARACTERS},
-                        },
+                    "photo": PHOTO_SCHEMA,
+                    "photos": {
+                        "type": "array",
+                        "items": PHOTO_SCHEMA,
+                        "maxItems": MAX_REPLY_PHOTOS,
+                        "description": "Several pictures sent with the reply, in order (instead of photo; "
+                        f"{REPLY_PHOTO_LISTS_CAPABILITY}). The whole request stays under 32 MiB.",
                     },
                     "sources": {
                         "type": ["string", "null"],
@@ -2012,6 +2111,11 @@ WAKER_BODY = {
                         "type": "object",
                         "description": "This waker wakes the session that answers what has no other home.",
                         "properties": {"session_id": {"type": "string"}, "title": {"type": "string"}},
+                    },
+                    "new_sessions": {
+                        "type": "boolean",
+                        "description": "With no fallback session it can wake, this waker starts a new study "
+                        "session for what has no other home.",
                     },
                     "fallback_after_seconds": {
                         "type": "number",
@@ -2306,6 +2410,7 @@ class AgentNoteService:
                 select(func.count(AgentNoteReply.sequence)).scalar_subquery(),
                 select(func.max(AgentNoteReply.sequence)).scalar_subquery(),
                 select(func.count(AgentNoteReplyPhoto.reply_id)).scalar_subquery(),
+                select(func.count(AgentNoteReplyMorePhoto.reply_id)).scalar_subquery(),
             )).one()
         asked = (document_id or "", review_card_id or "", sent_by_me, limit,
                  device_id if sent_by_me is not None else "")
@@ -2373,7 +2478,7 @@ class AgentNoteService:
         image = decode_image(payload["image"]) if "image" in payload else None
         strokes = encode_strokes(payload.get("strokes"))
         strokes_sha256 = hashlib.sha256(strokes[0]).hexdigest() if strokes else None
-        photo = decode_photo(payload)
+        photos = decode_photos(payload)
         if image is None and strokes:
             raise invalid("strokes are drawn on the image; a reply without an image has none")
         identity = {
@@ -2384,12 +2489,17 @@ class AgentNoteService:
             "strokes_sha256": strokes_sha256,
             "message": message,
         }
-        if photo is not None:  # replies without a photo keep the hash they always had
+        if photos:  # replies without a photo keep the hash they always had; with one, as before photos lists
             identity["photo"] = {
-                "media_type": photo[0].media_type,
-                "sha256": photo[0].sha256,
-                "capture": photo[1],
+                "media_type": photos[0][0].media_type,
+                "sha256": photos[0][0].sha256,
+                "capture": photos[0][1],
             }
+        if len(photos) > 1:
+            identity["more_photos"] = [
+                {"media_type": photo.media_type, "sha256": photo.sha256, "capture": capture}
+                for photo, capture in photos[1:]
+            ]
         if sources is not None:  # no sources: the hash as before; other sources conflict, as a message does
             identity["sources"] = sources
         content_sha256 = canonical_hash(identity)
@@ -2400,7 +2510,7 @@ class AgentNoteService:
             note = self._note(session, note_id)  # a reply to a deleted note is still accepted
             if image is None and note.image_sha256 is not None:
                 raise invalid("image is required")
-            if image is None and not (message or "").strip() and photo is None:
+            if image is None and not (message or "").strip() and not photos:
                 raise invalid("a reply without an image needs a message or a photo")
             image_record = self.object_store.put_bytes(session, image.content, image.media_type) if image else None
             strokes_record = (
@@ -2423,19 +2533,24 @@ class AgentNoteService:
                 content_sha256=content_sha256,
             )
             session.add(reply)
-            stored_photo = None
-            if photo is not None:
-                photo_object = self.object_store.put_bytes(session, photo[0].content, photo[0].media_type)
-                stored_photo = AgentNoteReplyPhoto(
-                    reply_id=reply_id,
-                    media_type=photo[0].media_type,
-                    image_sha256=photo_object.sha256,
-                    image_width=photo[0].width,
-                    image_height=photo[0].height,
-                    image_bytes=len(photo[0].content),
-                    capture=photo[1],
+            stored_photos: list[ReplyPhotoRow] = []
+            for position, (photo, capture) in enumerate(photos):
+                photo_object = self.object_store.put_bytes(session, photo.content, photo.media_type)
+                fields = {
+                    "reply_id": reply_id,
+                    "media_type": photo.media_type,
+                    "image_sha256": photo_object.sha256,
+                    "image_width": photo.width,
+                    "image_height": photo.height,
+                    "image_bytes": len(photo.content),
+                    "capture": capture,
+                }
+                stored = (
+                    AgentNoteReplyPhoto(**fields) if position == 0
+                    else AgentNoteReplyMorePhoto(position=position, **fields)
                 )
-                session.add(stored_photo)
+                session.add(stored)
+                stored_photos.append(stored)
             # Who covers the note as the reply arrives: its sender's agents, topic owners, listening or woken
             # by a waker ("Who answers", "Wakers"). The user's choice: the reply keeps it, and names only that
             # agent.
@@ -2465,15 +2580,16 @@ class AgentNoteService:
             self._stored(self.reply_stored_hooks,
                          {"reply_id": reply_id, "note_id": note_id, "device_id": device_id})
             listening = listening_answer(session, note, utc_now(), choice)
-            return 201, {**reply_record(reply, stored_photo), "listening": listening}
+            return 201, {**reply_record(reply, stored_photos), "listening": listening}
 
     def _reply_answer(self, session: Session, reply: AgentNoteReply) -> dict:
         """A stored reply and whether an agent hears it now (the phone tells the user when none does)."""
         note = self._note(session, reply.note_id)
-        photo = session.get(AgentNoteReplyPhoto, reply.id)
+        photos = reply_photos(session, [reply.id]).get(reply.id)
         item = session.get(AgentNoteHandling, reply.id)
         choice = stored_choice(item.answer_by) if item is not None else None  # as when it arrived
-        return {**reply_record(reply, photo), "listening": listening_answer(session, note, utc_now(), choice)}
+        listening = listening_answer(session, note, utc_now(), choice)
+        return {**reply_record(reply, photos), "listening": listening}
 
     def listening(self, note_id: str) -> dict:
         with self.database.session_factory() as session:
@@ -2575,7 +2691,7 @@ class AgentNoteService:
             raise AgentNoteError("agent_note_conflict", "a different reply with this reply_id exists")
         return reply
 
-    def reply_file(self, reply_id: str, kind: str) -> tuple[str, str]:
+    def reply_file(self, reply_id: str, kind: str, position: int = 0) -> tuple[str, str]:
         with self.database.session_factory() as session:
             reply = session.scalar(select(AgentNoteReply).where(AgentNoteReply.id == reply_id))
             if reply is None:
@@ -2585,7 +2701,10 @@ class AgentNoteService:
                     raise AgentNoteError("agent_note_not_found", "this reply has no image")
                 return reply.image_sha256, reply.media_type
             if kind == "photo":
-                photo = session.get(AgentNoteReplyPhoto, reply.id)
+                photo = (
+                    session.get(AgentNoteReplyPhoto, reply.id) if position == 0
+                    else session.get(AgentNoteReplyMorePhoto, (reply.id, position))
+                )
                 if photo is None:
                     raise AgentNoteError("agent_note_not_found", "this reply has no photo")
                 return photo.image_sha256, photo.media_type
@@ -3570,6 +3689,21 @@ def register_agent_note_routes(
         reply_id: str, request: Request, _device=Depends(current_device)  # noqa: B008
     ) -> Response:
         sha256, media_type = service.reply_file(path_uuid(reply_id, "reply"), "photo")
+        return stored_file(request, object_store, sha256, media_type)
+
+    @app.get(
+        "/v1/agent-notes/replies/{reply_id}/photos/{position}",
+        response_class=Response,
+        responses={**IMAGE_RESPONSE, **ERROR_RESPONSES},
+        description="One photo of a reply that carries several, by its place in photos (0 is the first, "
+        "also at .../photo); 404 when the reply has no such photo.",
+    )
+    def agent_note_reply_photo_at(
+        reply_id: str, position: int, request: Request, _device=Depends(current_device)  # noqa: B008
+    ) -> Response:
+        if position < 0 or position >= MAX_REPLY_PHOTOS:
+            raise AgentNoteError("agent_note_not_found", "this reply has no such photo")
+        sha256, media_type = service.reply_file(path_uuid(reply_id, "reply"), "photo", position)
         return stored_file(request, object_store, sha256, media_type)
 
     @app.get("/v1/agent-notes/{note_id}", response_model=AgentNoteRecord, responses=ERROR_RESPONSES)
