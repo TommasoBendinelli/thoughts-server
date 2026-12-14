@@ -26,6 +26,7 @@ import anyio
 
 from .auth import bearer_token, token_hash
 from .auth_limits import AuthFailureLimiter
+from .live_page_views import logged_path
 
 # Routes that answer without a device token. Anything else needs one, so a route
 # added later is protected here unless it is listed (tests compare this with the
@@ -49,7 +50,13 @@ PUBLIC_PATHS = frozenset({
     # The web app's files: GET only, no body.
     "/app",
 })
-PUBLIC_PREFIXES = ("/open/document/", "/app/")
+# A view of a live page (protocol/html-live-pages.md 6): its random token in the path is its key, and
+# the page's own requests (forms, its scripts) carry no device token; bodies up to LIVE_PAGE_LIMIT_BYTES.
+# The admin page's routes (protocol/server-admin.md) check the admin token themselves, which is no device's;
+# bodies up to ADMIN_LIMIT_BYTES.
+PUBLIC_PREFIXES = ("/open/document/", "/app/", "/live/", "/v1/admin/")
+ADMIN_LIMIT_BYTES = 16 * 1024
+LIVE_PAGE_LIMIT_BYTES = 10 * 1024 * 1024
 JSON_BODY_LIMIT_BYTES = 32 * 1024 * 1024
 WEB_LOGIN_LIMIT_BYTES = 4 * 1024
 SIGN_IN_PATHS = frozenset({"/v1/web/login", "/v1/apps/sign-in"})
@@ -69,7 +76,7 @@ class _BodyTooLarge(Exception):
 def _log(scope, status: int, reason: str) -> None:
     LOG.info(json.dumps({
         "method": scope.get("method", ""),
-        "route": scope.get("path", ""),
+        "route": logged_path(scope.get("path", "")),
         "status": status,
         "error_code": reason,
         "client": scope["client"][0] if scope.get("client") else "unknown",
@@ -117,6 +124,10 @@ class RequestGuardMiddleware:
             return WEB_LOGIN_LIMIT_BYTES
         if path == "/app" or path.startswith("/app/"):
             return 0  # files are only read
+        if path.startswith("/live/"):
+            return LIVE_PAGE_LIMIT_BYTES
+        if path.startswith("/v1/admin/"):
+            return ADMIN_LIMIT_BYTES
         return self.object_limit_bytes if path == "/v1/objects" else self.json_limit_bytes
 
     async def __call__(self, scope, receive, send) -> None:

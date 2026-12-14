@@ -2538,6 +2538,100 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /v1/agent-proposals/summary:
+    get:
+      summary: Agent Proposal Summary
+      operationId: agent_proposal_summary_v1_agent_proposals_summary_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Agent Proposal Summary V1 Agent Proposals Summary Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/agent-proposals:
+    get:
+      summary: Agent Proposals Of Document
+      operationId: agent_proposals_of_document_v1_agent_proposals_get
+      parameters:
+      - name: filename
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 5
+          maxLength: 255
+          pattern: ^[^/\\]+\.pdf$
+          title: Filename
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v1/agent-proposal-decisions:
+    post:
+      summary: Decide Agent Proposals
+      operationId: decide_agent_proposals_v1_agent_proposal_decisions_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebProposalDecisionRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentProposalResolutionRecord'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /v1/build-input-snapshots:
     post:
       summary: Create Build Input Snapshot
@@ -6545,6 +6639,75 @@ components:
       - action
       - proposal_ids
       title: AgentProposalResolutionRequest
+    WebProposalDecisionRequest:
+      properties:
+        operation_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Operation Id
+        device_sequence:
+          type: integer
+          maximum: 2147483647.0
+          minimum: 1.0
+          title: Device Sequence
+        filename:
+          type: string
+          maxLength: 255
+          minLength: 5
+          pattern: ^[^/\\]+\.pdf$
+          title: Filename
+        action:
+          type: string
+          enum:
+          - accept
+          - reject
+          title: Action
+        proposals:
+          items:
+            $ref: '#/components/schemas/WebProposalIdentity'
+          type: array
+          maxItems: 500
+          minItems: 1
+          title: Proposals
+      type: object
+      required:
+      - operation_id
+      - device_sequence
+      - filename
+      - action
+      - proposals
+      title: WebProposalDecisionRequest
+      description: 'POST /v1/agent-proposal-decisions: Accept or Reject proposals of one
+        Library PDF.'
+    WebProposalIdentity:
+      properties:
+        id:
+          type: string
+          pattern: ^[a-z0-9][a-z0-9._:-]{0,127}$
+          title: Id
+        source_file:
+          type: string
+          maxLength: 1024
+          minLength: 1
+          title: Source File
+        source_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          title: Source Sha256
+        wrapper_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          title: Wrapper Sha256
+      type: object
+      required:
+      - id
+      - source_file
+      - source_sha256
+      - wrapper_sha256
+      title: WebProposalIdentity
+      description: A pending proposal exactly as GET /v1/agent-proposals showed it (protocol/web-proposals.md
+        3).
     AgentProposalUndoRequest:
       properties:
         operation_id:

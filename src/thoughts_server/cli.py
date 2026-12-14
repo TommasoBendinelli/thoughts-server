@@ -395,6 +395,53 @@ def _project_link_command(args) -> None:
         raise SystemExit(1)
 
 
+ADMIN_TOKEN_VARIABLE = "THOUGHTS_ADMIN_TOKEN_SHA256"
+
+
+def set_environment_line(path: Path, name: str, value: str) -> None:
+    """Write ``name=value`` into the environment file ``path`` in place of any earlier ``name=`` line,
+    atomically, keeping the file's other lines, owner and mode (0600 for a new file)."""
+    import os
+
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    kept = [line for line in lines if not line.strip().startswith(name + "=")]
+    kept.append(f"{name}={value}")
+    status = path.stat() if path.exists() else None
+    temporary = path.with_name(path.name + ".admin-token.tmp")
+    mode = status.st_mode & 0o777 if status else 0o600
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with open(descriptor, "w", encoding="utf-8") as output:
+        output.write("\n".join(kept) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    if status is not None:
+        # Not root: the file stays this user's, as it was when this user could write it.
+        with contextlib.suppress(PermissionError):
+            os.chown(temporary, status.st_uid, status.st_gid)
+        os.chmod(temporary, mode)
+    os.replace(temporary, path)
+
+
+def _admin_token(env_file: str | None) -> None:
+    """A new admin token (protocol/server-admin.md): the token on stdout, once; only its hash is kept."""
+    import secrets
+
+    from .auth import token_hash
+
+    token = secrets.token_urlsafe(32)
+    digest = token_hash(token)
+    if env_file:
+        set_environment_line(Path(env_file), ADMIN_TOKEN_VARIABLE, digest)
+        print(f"{ADMIN_TOKEN_VARIABLE} is set in {env_file}. Restart the API (systemctl restart "
+              "thoughts-api) to use the new token; the old one stops working then.", file=sys.stderr)
+    else:
+        print(f"Put this line in the server's environment file and restart the API:\n"
+              f"{ADMIN_TOKEN_VARIABLE}={digest}", file=sys.stderr)
+    print("The admin token, shown only now (keep it in your password manager; it opens /app/admin.html):",
+          file=sys.stderr)
+    print(token)
+
+
 def admin_main() -> None:
     parser = argparse.ArgumentParser(description="Administer Thoughts Server")
     parser.add_argument("--database-url")
@@ -415,6 +462,18 @@ def admin_main() -> None:
     rotate_parser.add_argument("device_id")
     rotate_parser.add_argument("--token")
     subparsers.add_parser("list-devices")
+    admin_token_parser = subparsers.add_parser(
+        "admin-token",
+        help="Make a new admin token for the admin page and print it once.",
+        description=(
+            "Make a new admin token for Thoughts Web's admin page (protocol/server-admin.md) and "
+            "print it once; the server keeps only its SHA-256, THOUGHTS_ADMIN_TOKEN_SHA256. With "
+            "--env-file the line is written into that file (replacing an earlier one); restart the API "
+            "afterwards. A new token ends the old one."
+        ),
+    )
+    admin_token_parser.add_argument("--env-file", metavar="PATH",
+                                    help="the server's environment file, e.g. /etc/thoughts/server.env")
     invite_parser = subparsers.add_parser(
         "invite",
         help="Give a login an invite (creating the login when it does not exist) and print its link.",
@@ -506,6 +565,10 @@ def admin_main() -> None:
     audit_link_parser.add_argument("--owner-library", required=True)
     audit_link_parser.add_argument("--with", dest="member_username", required=True, metavar="USERNAME")
     args = parser.parse_args()
+    if args.command == "admin-token":
+        # Needs no database: it may run as root to write the environment file.
+        _admin_token(args.env_file)
+        return
     if args.command in {"share-project", "unshare-project", "audit-project-link"}:
         _project_link_command(args)
         return

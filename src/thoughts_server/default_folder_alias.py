@@ -26,7 +26,9 @@ class DefaultFolderAliasMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http" or not segments.alias_active():
+        # A view of a live page (/live/...) carries another site's paths and bodies: never the Library's.
+        if (scope.get("type") != "http" or not segments.alias_active()
+                or scope.get("path", "").startswith("/live/")):
             await self.app(scope, receive, send)
             return
         scope = dict(scope)

@@ -593,7 +593,7 @@ def canonical_for_project(session, store, project_id: str) -> dict | None:
 _VERIFIED_OBJECTS: dict[tuple[str, str], dict] = {}
 
 
-def canonical_projects(session, store) -> list[dict]:
+def canonical_projects(session, store, *, manifest_records: dict | None = None) -> list[dict]:
     """Load and validate the complete current Project authority without writes."""
     from sqlalchemy import select
     from .models import SourceFile
@@ -615,6 +615,8 @@ def canonical_projects(session, store) -> list[dict]:
         if record.path != configured_manifest_path(value) or value["id"] in ids:
             raise ValueError("Project configuration has a conflicting identity: " + record.path)
         ids.add(value["id"])
+        if manifest_records is not None:
+            manifest_records[value["id"]] = record
         for folder in value["source_folders"]:
             if folder["path"] in owners:
                 raise ValueError("Source folder belongs to multiple Projects: " + folder["path"])

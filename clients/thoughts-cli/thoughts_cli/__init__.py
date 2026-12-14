@@ -24,7 +24,7 @@ Library use (the claude.ai connector):
 Pure stdlib; Python 3.11 or later.
 """
 
-__version__ = "1.17.0"
+__version__ = "1.19.0"
 
 from .client import ThoughtsClient  # noqa: E402
 

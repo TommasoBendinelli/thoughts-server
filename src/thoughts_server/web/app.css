@@ -473,6 +473,9 @@ main { min-height: calc(100vh - var(--bar-h)); }
 }
 .page-input::-webkit-inner-spin-button, .page-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 @media (max-width: 560px) { .viewer-bar .zoom { display: none; } }
+/* Open in Thoughts Desktop (desktop-link.js): shorter on a medium window, not on a phone or tablet. */
+@media (max-width: 860px) { .viewer-bar .desktop-open .wide-only { display: none; } }
+@media (max-width: 560px), (hover: none) and (pointer: coarse) { .viewer-bar .desktop-open { display: none; } }
 
 .pdf-scroll { flex: 1 1 auto; background: var(--surface-2); padding: 16px 0 120px; overflow-x: hidden; }
 .pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 14px; margin: 0 auto; padding: 0 var(--gutter); }
@@ -503,6 +506,16 @@ main { min-height: calc(100vh - var(--bar-h)); }
 .ov.dislike { background: var(--dislike); border-bottom: 2px solid rgba(214, 64, 48, 0.9); }
 .ov.question { background: var(--question); border-bottom: 2px dashed rgba(190, 120, 0, 0.95); }
 .ov.feedback { pointer-events: auto; cursor: pointer; }
+/* Drawings (document-feedback.md 10): strokes over the whole page; only the strokes take clicks. */
+.ov.ink { inset: 0; width: 100%; height: 100%; border-radius: 0; overflow: visible; }
+.ov.ink .ink-hit { pointer-events: stroke; cursor: pointer; }
+/* Drawing on the pages (pdf-draw.js): the ink above everything, the text not selectable meanwhile. */
+.pdf-ink { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 4; overflow: visible; pointer-events: none; }
+.pdf-pages.drawing .pdf-page { cursor: crosshair; touch-action: none; user-select: none; -webkit-user-select: none; }
+.pdf-pages.drawing .textLayer, .pdf-pages.drawing .link-layer, .pdf-pages.drawing .overlay-layer * { pointer-events: none; }
+.pdf-pages.drawing.erasing .pdf-page { cursor: cell; }
+.pdf-pages.drawing.panning .pdf-page { cursor: grab; touch-action: auto; }
+.viewer-bar.ink-tools { flex-wrap: wrap; }
 
 /* PDF.js text layer (from pdf_viewer.css, 4.10) */
 .textLayer {
@@ -524,6 +537,9 @@ main { min-height: calc(100vh - var(--bar-h)); }
   background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
 }
 .selection-bar .btn { min-height: 32px; padding: 0 12px; font-size: 13px; }
+/* Over a live page shown through the server (live-view.js), which sits above everything else. */
+.live-selection-bar { z-index: 80; }
+.live-page .html-page-bar .count { margin-left: 6px; }
 
 /* ---------- Review ---------- */
 
@@ -589,3 +605,176 @@ main { min-height: calc(100vh - var(--bar-h)); }
 .agent-sessions .list-item { cursor: default; }
 .agent-sessions .list-item:hover { background: none; }
 .agent-cost { font-variant-numeric: tabular-nums; }
+
+/* The drawing toolbar replaces the header so the page keeps its position. */
+.live-stage { position: relative; flex: 1; min-height: 0; }
+.live-stage .html-page-frame, .live-ink { position: absolute; inset: 0; width: 100%; height: 100%; }
+.live-ink { touch-action: none; user-select: none; }
+.ink-tools { gap: 6px; flex: none; flex-wrap: wrap; }
+.ink-tools .ink-color {
+  width: 26px; height: 26px; border: 3px solid var(--surface); border-radius: 50%; cursor: pointer;
+}
+.ink-tools .ink-color[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--text); }
+.ink-tools .btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+dialog.dialog:has(.ink-preview) { width: min(1400px, 95vw); max-height: 92dvh; }
+.ink-preview .html-page-bar { position: sticky; top: 0; }
+.drawing-feedback .dialog-actions { flex-wrap: wrap; }
+.ink-preview .ink-comment { padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.live-feedback-menu .drawing-entry { flex-direction: column; align-items: stretch; gap: 3px; max-width: 360px; }
+.ink-preview canvas { display: block; width: 100%; }
+@media (max-width: 640px) {
+  .live-page .html-page-bar { gap: 4px; padding: 6px 8px; flex-wrap: wrap; flex: none; }
+  .live-page .html-page-bar .btn.small { padding: 0 7px; }
+  .live-page .html-page-bar .ellipsis { flex-basis: 100%; }
+}
+.live-feedback-menu { z-index: 80; max-height: 75dvh; overflow: auto; }
+.live-feedback-menu .clear-page-feedback {
+  position: sticky; bottom: 0; background: var(--surface); color: var(--danger);
+  border-top: 1px solid var(--border); border-radius: 0;
+}
+.feedback-undo { border: 0; background: none; color: inherit; text-decoration: underline; cursor: pointer; }
+
+/* ---------- Server admin (admin.html, protocol/server-admin.md) ---------- */
+
+.admin-back { margin: 0 0 8px -10px; }
+.admin-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin: 0 0 12px; }
+.admin-stat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; }
+.admin-stat strong { display: block; font-size: 20px; font-weight: 650; }
+.admin-stat span { font-size: 12px; color: var(--muted); }
+.admin-section-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.admin-section-head h2 { flex: 1 1 auto; font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.admin-toggles { gap: 16px; margin-bottom: 8px; }
+.admin-row { display: flex; align-items: center; gap: 12px; padding: 12px 14px; flex-wrap: wrap; }
+.admin-row .title { font-weight: 600; }
+.admin-row .meta { font-size: 13px; color: var(--muted); }
+.admin-row.admin-ended { opacity: 0.7; }
+.admin-actions { flex: none; gap: 6px; }
+.admin-password-box { display: flex; flex-direction: column; gap: 14px; }
+.admin-password-box[hidden] { display: none; }
+.btn.primary.admin-danger { background: var(--danger); border-color: var(--danger); }
+
+/* ---------- Agent proposals (proposals.js, web-proposals.md) ---------- */
+
+:root { --proposal: rgba(128, 72, 214, 0.2); --proposal-line: rgba(128, 72, 214, 0.85); --proposal-panel-w: 460px; }
+.lib-flag.proposals { color: var(--accent); background: var(--accent-soft); cursor: pointer; }
+.lib-flag.proposals:hover { filter: brightness(0.97); text-decoration: underline; }
+.proposals-btn { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.proposals-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+
+.proposal-panel {
+  position: fixed; z-index: 30; top: var(--bar-h); right: 0; bottom: 0; width: min(var(--proposal-panel-w), 100vw);
+  display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+.proposal-panel[hidden] { display: none; }
+@media (min-width: 1100px) {
+  /* Wide screens: the PDF makes room for the panel instead of going under it. */
+  .viewer-shell.proposals-open { padding-right: var(--proposal-panel-w); }
+  .proposal-panel { box-shadow: none; }
+}
+.proposal-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px 4px 16px; }
+.proposal-head h2 { margin: 0; font-size: 16px; flex: 1 1 auto; }
+.proposals-count { color: var(--muted); font-weight: 500; }
+.proposal-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 12px 10px 16px; border-bottom: 1px solid var(--border); }
+.proposal-tools .spacer, .proposal-actions .spacer { flex: 1 1 auto; }
+.proposal-views { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface-2); }
+.proposal-views button {
+  border: 0; background: none; color: var(--muted); font: inherit; font-size: 12.5px; padding: 4px 8px;
+  border-radius: 6px; cursor: pointer;
+}
+.proposal-views button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+.proposal-status { margin: 10px 12px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.proposal-status:empty { display: none; }
+.proposal-status .spinner { width: 14px; height: 14px; }
+.proposal-list { flex: 1 1 auto; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; overscroll-behavior: contain; }
+.proposal-empty { padding: 24px 8px; text-align: center; }
+.proposal-card {
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; background: var(--surface);
+  display: flex; flex-direction: column; gap: 8px; scroll-margin: 12px;
+}
+.proposal-card.current { border-color: var(--proposal-line); box-shadow: 0 0 0 1px var(--proposal-line); }
+.proposal-card:focus { outline: none; }
+.proposal-meta { display: flex; justify-content: space-between; gap: 8px; }
+.proposal-meta > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proposal-why { margin: 0; font-weight: 550; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal-by a { color: var(--accent); }
+.proposal-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.proposal-issues { margin-top: 4px; }
+.pw {
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; line-height: 1.55; background: var(--surface-2);
+  padding: 8px 10px; border-radius: 6px; max-height: 360px; overflow: auto;
+}
+.pw del { background: var(--danger-soft); color: var(--danger); text-decoration: line-through; text-decoration-thickness: 1px; border-radius: 3px; }
+.pw ins { background: var(--ok-soft); color: var(--ok); text-decoration: none; border-radius: 3px; }
+.pw del + ins { margin-left: 3px; }
+.pw-fold {
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted); border-radius: 4px;
+  font: inherit; font-size: 12px; line-height: 1.2; padding: 0 5px; cursor: pointer;
+}
+.pw-side { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 560px) { .pw-side { grid-template-columns: 1fr; } }
+.pw-label { font-size: 11px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; color: var(--faint); margin: 2px 0 4px; }
+.pw-pre {
+  margin: 0 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12.5px;
+  background: var(--surface-2); padding: 8px 10px; border-radius: 6px; max-height: 300px; overflow: auto;
+}
+.ov.proposal { background: var(--proposal); border-bottom: 2px solid var(--proposal-line); }
+.ov.proposal.clickable { pointer-events: auto; cursor: pointer; }
+.ov.proposal.current { background: rgba(128, 72, 214, 0.34); box-shadow: 0 0 0 1.5px var(--proposal-line); }
+
+/* ---------- Feedback editor (feedback-editor.js), as the Mac's ---------- */
+.feedback-editor {
+  width: min(420px, calc(100vw - 16px)); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+  z-index: 75; /* over a live page (70), under toasts (80) */
+}
+/* On a PDF it scrolls with the pages, under the sticky bars. */
+.feedback-editor.in-page { position: absolute; z-index: 15; }
+.feedback-editor .fe-quote {
+  margin: 0; font-style: italic; color: var(--muted); overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere;
+}
+.feedback-editor .fe-kinds { display: flex; align-items: center; gap: 6px; }
+.feedback-editor .fe-kinds .grow { flex: 1 1 auto; }
+.menu.feedback-editor button.fe-kind {
+  width: auto; min-width: 70px; justify-content: center; padding: 5px 10px; font-size: 13px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text);
+}
+.menu.feedback-editor button.fe-kind.on { font-weight: 650; border-width: 2px; padding: 4px 9px; }
+.menu.feedback-editor button.fe-kind.like.on { border-color: rgba(31, 150, 90, 0.95); background: var(--like); }
+.menu.feedback-editor button.fe-kind.dislike.on { border-color: rgba(214, 64, 48, 0.95); background: var(--dislike); }
+.menu.feedback-editor button.fe-kind.question.on,
+.menu.feedback-editor button.fe-kind.other.on { border-color: rgba(190, 120, 0, 0.95); background: var(--question); }
+.menu.feedback-editor button.fe-star {
+  width: auto; padding: 2px 6px; font-size: 19px; line-height: 1; color: var(--muted); background: none;
+}
+.menu.feedback-editor button.fe-star.on { color: #d99a00; }
+.feedback-editor .fe-comment { min-height: 92px; }
+.feedback-editor .fe-pictures { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.feedback-editor .fe-thumb-wrap { position: relative; display: inline-flex; }
+.menu.feedback-editor button.fe-thumb {
+  width: 58px; height: 58px; padding: 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+  background: var(--surface-2); justify-content: center;
+}
+.menu.feedback-editor button.fe-thumb.missing { border-style: dashed; }
+.feedback-editor .fe-thumb-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.menu.feedback-editor button.fe-thumb-remove {
+  position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; justify-content: center;
+  border-radius: 50%; background: rgba(0, 0, 0, 0.6); color: #fff; font-weight: 650; font-size: 13px;
+}
+.menu.feedback-editor button.fe-add-picture { width: auto; padding: 0 8px; min-height: 30px; }
+.feedback-editor .fe-message { margin: 0; color: var(--danger); white-space: pre-line; }
+.feedback-editor .fe-dates { margin: 0; }
+.feedback-editor .fe-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.menu.feedback-editor .fe-actions button.btn { width: auto; padding: 0 10px; min-height: 30px; justify-content: center; border: 1px solid var(--border); }
+.menu.feedback-editor .fe-actions button.btn.danger { color: var(--danger); }
+.fe-picture-dialog img { max-width: 100%; max-height: 70vh; object-fit: contain; display: block; margin: 0 auto; }
+/* Change passage: select the new passage, then Save passage. */
+.passage-banner {
+  position: fixed; z-index: 55; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 14px; border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); font-size: 14px;
+  max-width: calc(100vw - 2 * var(--gutter));
+}
+.live-feedback-menu button.feedback-entry { flex-direction: column; align-items: flex-start; gap: 4px; max-width: 360px; }
+.live-feedback-menu button.feedback-entry .entry-head { display: flex; align-items: center; gap: 6px; }
+.live-feedback-menu button.feedback-entry .entry-star { color: #d99a00; }

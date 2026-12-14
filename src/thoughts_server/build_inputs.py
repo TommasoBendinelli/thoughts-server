@@ -354,12 +354,27 @@ def latest_build_input_identities(session: Session, device_id: str | None = None
     return identities
 
 
-def _latest_build_input_identities(session: Session) -> dict[str, dict]:
-    ranked = select(
+def _ranked_build_inputs():
+    return select(
         BuildInputSnapshot.target, BuildInputSnapshot.sha256, BuildInputSnapshot.project,
         func.row_number().over(partition_by=BuildInputSnapshot.target,
                                order_by=BuildInputSnapshot.created_at.desc()).label("rank"),
     ).where(BuildInputSnapshot.schema_version == 3).subquery()
+
+
+def latest_build_input_snapshots(session: Session, targets: list[str]) -> dict[str, BuildInputSnapshot]:
+    """Fetch the current v3 rows together, without decoding superseded inventories."""
+    if not targets:
+        return {}
+    ranked = _ranked_build_inputs()
+    rows = session.scalars(select(BuildInputSnapshot).join(
+        ranked, ranked.c.sha256 == BuildInputSnapshot.sha256
+    ).where(ranked.c.rank == 1, ranked.c.target.in_(targets)))
+    return {row.target: row for row in rows}
+
+
+def _latest_build_input_identities(session: Session) -> dict[str, dict]:
+    ranked = _ranked_build_inputs()
     return {row.target: {"target": row.target, "sha256": row.sha256, "project": row.project}
             for row in session.execute(select(ranked).where(ranked.c.rank == 1))}
 

@@ -9,14 +9,15 @@ import hashlib
 from .models import SourceFile
 
 
-def source_manifests(session, store, project: dict) -> list[dict]:
+def source_manifests(session, store, project: dict, *, source: SourceFile | None = None) -> list[dict]:
     """Deliver exact canonical rendering manifests with the project catalogue.
 
     These are required even when a PDF and its reader sources were cached.
     Source records and object hashes, rather than mutable disk files, are authoritative.
     """
     from .project_configuration import canonical_manifest_record
-    source = canonical_manifest_record(session, project["id"])
+    if source is None:
+        source = canonical_manifest_record(session, project["id"])
     if source is not None:
         path = source.path
         raw = store.path(source.object_sha256).read_bytes()

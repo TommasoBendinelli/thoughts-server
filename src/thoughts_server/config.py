@@ -150,6 +150,14 @@ class Settings:
     # <state_root>/server-agents/secret.key, made 0600 on first use. THOUGHTS_SERVER_AGENTS_SECRET_FILE
     # names one file for every Library instead (the Library's ID is bound into each sealed key).
     server_agents_secret_file: Path | None = None
+    # Live pages through the server (protocol/html-live-pages.md 6): for each Library ID, the hosts whose
+    # live pages its devices may view through the server: (library_id, (host, "*.domain", ...)) pairs, from
+    # THOUGHTS_LIVE_PAGE_PROXY such as default=box.example.ts.net,*.lab.example (or JSON). Empty: none may.
+    live_page_proxy_hosts: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # The server's admin page (protocol/server-admin.md): the SHA-256 (hex) of the admin token that opens
+    # it; only the hash is kept here. THOUGHTS_ADMIN_TOKEN_SHA256, set by `thoughts-admin admin-token`.
+    # None: no admin page. Only the default Library serves it (libraries.derive_settings clears it).
+    admin_token_sha256: str | None = None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -271,6 +279,8 @@ class Settings:
             fcm_endpoint=(
                 os.environ.get("THOUGHTS_FCM_ENDPOINT", "").strip().rstrip("/") or DEFAULT_FCM_ENDPOINT
             ),
+            live_page_proxy_hosts=_live_page_proxy_hosts_from_env(),
+            admin_token_sha256=admin_token_sha256_from_env(),
             server_agents_enabled=os.environ.get("THOUGHTS_SERVER_AGENTS", "true").strip().lower()
             not in {"0", "false", "no"},
             server_agents_secret_file=(
@@ -301,6 +311,11 @@ class Settings:
         self.state_root.mkdir(parents=True, exist_ok=True)
         self.object_root.mkdir(parents=True, exist_ok=True)
         self.worktree_root.mkdir(parents=True, exist_ok=True)
+
+
+def _live_page_proxy_hosts_from_env() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    from .live_page_views import hosts_from_env
+    return tuple(sorted(hosts_from_env().items()))
 
 
 def proposal_decisions_strict_from_env() -> bool:
@@ -342,6 +357,19 @@ def _non_negative_int(name: str, default: int) -> int:
     value = int(os.environ.get(name, str(default)))
     if value < 0:
         raise ValueError(f"{name} must not be negative")
+    return value
+
+
+ADMIN_TOKEN_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def admin_token_sha256_from_env() -> str | None:
+    """THOUGHTS_ADMIN_TOKEN_SHA256: 64 hex digits, or None when unset (the error never shows the value)."""
+    value = os.environ.get("THOUGHTS_ADMIN_TOKEN_SHA256", "").strip().lower()
+    if not value:
+        return None
+    if not ADMIN_TOKEN_SHA256.fullmatch(value):
+        raise ValueError("THOUGHTS_ADMIN_TOKEN_SHA256 must be the SHA-256 of the admin token: 64 hex digits")
     return value
 
 

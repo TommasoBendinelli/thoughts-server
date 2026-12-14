@@ -770,3 +770,158 @@ def test_real_card_with_a_proposal_cutting_its_math_gets_its_regions(tmp_path):
     # The whole passage is covered: the text before, the proposals' (new) text and the math after.
     assert "Maximize the expected reward." in text and "policy-gradient identity" in text
     assert "samples y" in text.replace("\n", " ")
+
+
+# Letters typed as TeX accents and letter commands, braced and not (a card on "Erd\H{o}s"
+# was left unplaced for \H, 11 Dec 2026), with the word each one is part of.
+ACCENTED_WORDS = [
+    (r"Erd\H{o}s", "Erdős"), (r"Erd\H os", "Erdős"), (r"Erd{\H o}s", "Erdős"), (r"Erd{\H{o}}s", "Erdős"),
+    (r"P\'olya", "Pólya"), (r"P\'{o}lya", "Pólya"), (r"G\"odel", "Gödel"), (r"voil\`a", "voilà"),
+    (r"t\^ete", "tête"), (r"Espa\~na", "España"), (r"T\={o}ky\={o}", "Tōkyō"), (r"\.{Z}ubr", "Żubr"),
+    (r"fa\c{c}ade", "façade"), (r"fa\c cade", "façade"), (r"Wa\l\k{e}sa", "Wałęsa"), (r"\v{C}ech", "Čech"),
+    (r"Rom\^an\u{a}", "Română"), (r"\r{A}ngstr\"om", "Ångström"), (r"\d{S}iva", "Ṣiva"),
+    (r"\b{k}ed", "ḵed"), (r"\t{oo}k", "o͡ok"), (r"na\"{\i}ve", "naïve"), (r"na\"\i ve", "naïve"),
+    (r"na{\"\i}ve", "naïve"), (r"\v{\j}ob", "ǰob"), (r"Stra\ss e", "Straße"), (r"S\o ren", "Søren"),
+    (r"{\L}\'od\'z", "Łódź"), (r"\AE sop", "Æsop"), (r"c\oe{}ur", "cœur"), (r"\aa{}ker", "åker"),
+]
+
+
+def test_card_with_text_accents_is_instrumented_word_by_word():
+    from thoughts_server.renderer_tools.publish_phone_source_bundle import tex_literal_text
+
+    answer = " ".join(source for source, _ in ACCENTED_WORDS)
+    text = ("\\documentclass{article}\n\\begin{document}\nBefore.\n"
+            + span(ALL_REDUCE, "Names: " + answer + " end.") + "\\end{document}\n")
+    _, report = instrument_source(text.encode())
+    key = "card:" + ALL_REDUCE + ":0"
+    assert key in {m["key"] for m in report["markers"]}
+    assert not report["unresolved"]
+    assert not [item for item in report["uncovered"] if "opaque" in item["reason"]]
+    raw = text.encode()
+    words = [raw[s["source_start"]:s["source_end"]].decode() for s in report["render_segments"] if s["key"] == key]
+    # Each word is one segment, with no marker inside it, and its letters are those the PDF shows.
+    assert words == ["Names:", *(source for source, _ in ACCENTED_WORDS), "end."]
+    assert [tex_literal_text(word) for word in words[1:-1]] == [word for _, word in ACCENTED_WORDS]
+
+
+def test_text_accents_in_literal_text():
+    from thoughts_server.renderer_tools.publish_phone_source_bundle import tex_literal_text
+
+    literal = tex_literal_text(r"Erd\H{o}s overlap; \textbf{G\"odel}, Stra\ss e and \ss{} too")
+    assert " ".join(literal.split()) == "Erdős overlap; Gödel , Straße and ß too"
+    # An accent over nothing prints the accent alone: not a letter.
+    assert "\u0303" not in tex_literal_text(r"\~{}50")
+
+
+def test_a_redefined_accent_command_keeps_its_own_meaning():
+    # A note that gives \d its own meaning (here a letter) is expanded as its macro, never read as dot-under.
+    text = ("\\documentclass{article}\n\\renewcommand{\\d}[1]{D#1}\n\\begin{document}\nBefore.\n"
+            + span(ALL_REDUCE, "Take \\d{x} and Erd\\H{o}s.") + "\\end{document}\n")
+    generated, report = instrument_source(text.encode())
+    assert not report["unresolved"]
+    raw = text.encode()
+    words = [raw[s["source_start"]:s["source_end"]].decode() for s in report["render_segments"]]
+    assert "Erd\\H{o}s." in words and "\\d{x}" not in words
+
+
+@pytest.mark.parametrize("encoding", ["T1", "OT1"])
+def test_card_with_text_accents_compiles_into_complete_regions(tmp_path, encoding):
+    if not all(shutil.which(name) for name in ("latexmk", "pdflatex", "qpdf")):
+        pytest.skip("real LaTeX toolchain required")
+    project = tmp_path / "docs-fixture"
+    source = project / "tex/source/cards.tex"
+    source.parent.mkdir(parents=True)
+    preamble = "\\usepackage[T1]{fontenc}\n\\usepackage{lmodern}\n" if encoding == "T1" else ""
+    # OT1, LaTeX's default, has no ogonek (\k); it builds ı, ł and the other accents from separate glyphs.
+    words = [source for source, _ in ACCENTED_WORDS if encoding == "T1" or "\\k" not in source]
+    raw = (
+        "\\documentclass{article}\n" + preamble
+        + "\\providecommand{\\ReviewCardMaskStart}[2]{}\n\\providecommand{\\ReviewCardMaskEnd}[2]{}\n"
+        "\\begin{document}\nOutside the answer.\n\n"
+        + span(ALL_REDUCE, "\\begin{itemize}\n\\item Circle packing, Heilbronn, Erd\\H{o}s overlap; "
+               + " ".join(words) + ".\n\\end{itemize}")
+        + "\nAfter the answer.\n\\end{document}\n"
+    ).encode()
+    source.write_bytes(raw)
+    from test_shipout_placements import register_project
+    register_project(tmp_path, project, 'tex/source/cards.tex')
+    build = compile_source(tmp_path, project, "cards.tex", run=_run)
+    path = "docs-fixture/tex/source/cards.tex"
+    publisher = publisher_for(tmp_path, raw, path)
+    record = SimpleNamespace(directory=build.pdf.parent, mapping={"pdf_name": build.pdf.name})
+    fragments = publisher._build_review_card_fragments(record, [{"source_file": path, "synctex_path": path}], {})
+    regions = fragments[(ALL_REDUCE, "0")]
+    with pdfplumber.open(build.pdf) as document:
+        page = document.pages[0]
+        selected = " ".join(page.crop((r["left"] * page.width - .05, r["top"] * page.height - .05,
+                                       r["right"] * page.width + .05, r["bottom"] * page.height + .05)).extract_text()
+                            for r in regions)
+    assert regions and "Heilbronn" in selected and "Erd" in selected
+    assert "Outside" not in selected and "After the answer" not in selected
+
+
+def test_visible_letters_of_an_accented_word_are_the_printed_ones():
+    # The text fallback reads Erd\H{o}s as the PDF prints it, with its letter at the accent's bytes.
+    from thoughts_server.review_source_link import _visible_stream
+
+    raw = "\\documentclass{article}\n\\begin{document}\nErd\\H{o}s and Stra\\ss e.\n\\end{document}\n".encode()
+    letters, offsets = _visible_stream("docs-x/tex/source/a.tex", raw)
+    assert "erdősandstrasse" in letters  # casefolded, as the PDF side is
+    at = letters.index("ő")
+    assert raw[offsets[at][0]:offsets[at][1]] == b"\\H{o}"
+
+
+# Steps numbered with circled digits (\mbox{\textcircled{\scriptsize 1}}) inside a card's passage, and
+# \phantom keeping room for one: a card on such a passage was left unplaced for \textcircled (14 Dec 2026).
+CIRCLED_PASSAGE = (
+    "Training goes in three stages: \\mbox{\\textcircled{\\scriptsize 1}} and \\mbox{\\textcircled{\\scriptsize 2}} "
+    "come first, then \\mbox{\\textcircled{\\scriptsize 3}}\\phantom{\\textcircled{\\tiny 3}}.\n"
+    "\\begin{itemize}\n  \\item \\mbox{\\textcircled{\\scriptsize 1}} \\textbf{Pre-training}: new state tokens.\n"
+    "  \\item \\textcircled{2} \\textbf{Post-training}: an action expert.\n\\end{itemize}"
+)
+
+
+def test_card_with_circled_numbers_is_instrumented():
+    text = ("\\documentclass{article}\n\\begin{document}\nBefore.\n"
+            + span(ALL_REDUCE, CIRCLED_PASSAGE) + "\nAfter.\n\\end{document}\n")
+    _, report = instrument_source(text.encode())
+    key = "card:" + ALL_REDUCE + ":0"
+    assert key in {m["key"] for m in report["markers"]}
+    assert not report["unresolved"]
+    assert not [item for item in report["uncovered"] if "opaque" in item["reason"]]
+    raw = text.encode()
+    words = [raw[s["source_start"]:s["source_end"]].decode() for s in report["render_segments"] if s["key"] == key]
+    assert "\\textcircled{\\scriptsize 1}" in words and "\\textcircled{2}" in words
+    assert not any("phantom" in word for word in words)
+
+
+def test_card_with_circled_numbers_compiles_into_complete_regions(tmp_path):
+    if not all(shutil.which(name) for name in ("latexmk", "pdflatex", "qpdf")):
+        pytest.skip("real LaTeX toolchain required")
+    project = tmp_path / "docs-fixture"
+    source = project / "tex/source/cards.tex"
+    source.parent.mkdir(parents=True)
+    raw = (
+        "\\documentclass{article}\n"
+        "\\providecommand{\\ReviewCardMaskStart}[2]{}\n\\providecommand{\\ReviewCardMaskEnd}[2]{}\n"
+        "\\begin{document}\nOutside the answer.\n\n"
+        + span(ALL_REDUCE, CIRCLED_PASSAGE)
+        + "\nAfter the answer.\n\\end{document}\n"
+    ).encode()
+    source.write_bytes(raw)
+    from test_shipout_placements import register_project
+    register_project(tmp_path, project, 'tex/source/cards.tex')
+    build = compile_source(tmp_path, project, "cards.tex", run=_run)
+    path = "docs-fixture/tex/source/cards.tex"
+    publisher = publisher_for(tmp_path, raw, path)
+    record = SimpleNamespace(directory=build.pdf.parent, mapping={"pdf_name": build.pdf.name})
+    fragments = publisher._build_review_card_fragments(record, [{"source_file": path, "synctex_path": path}], {})
+    regions = fragments[(ALL_REDUCE, "0")]
+    with pdfplumber.open(build.pdf) as document:
+        page = document.pages[0]
+        selected = " ".join(page.crop((r["left"] * page.width - .05, r["top"] * page.height - .05,
+                                       r["right"] * page.width + .05, r["bottom"] * page.height + .05)).extract_text()
+                            for r in regions)
+    flat = " ".join(selected.split())
+    assert regions and "Training goes in three stages" in flat and "Pre-training" in flat and "action expert" in flat
+    assert "Outside" not in selected and "After the answer" not in selected

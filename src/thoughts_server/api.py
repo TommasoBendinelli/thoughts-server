@@ -52,13 +52,17 @@ from .agent_notes import CLAIMS_CAPABILITY as AGENT_NOTE_CLAIMS_CAPABILITY
 from .agent_notes import OWNERS_CAPABILITY as AGENT_NOTE_OWNERS_CAPABILITY
 from .agent_notes import RESPONDER_CAPABILITY as AGENT_NOTE_RESPONDER_CAPABILITY
 from .agent_notes import MENTAL_MODEL_CAPABILITY
+from .agent_notes import MENTAL_MODEL_FIXED_PART_CAPABILITY
 from .agent_notes import RULES_CAPABILITY as AGENT_NOTE_RULES_CAPABILITY
 from .agent_notes import WAKERS_CAPABILITY as AGENT_NOTE_WAKERS_CAPABILITY
 from .agent_notes import CHANGES_CAPABILITY as AGENT_NOTE_CHANGES_CAPABILITY
 from .agent_notes import register_agent_note_routes
 from .agent_proposals import (
+    MOVE_AMBIGUOUS,
+    MOVE_INCOMPLETE,
     AgentProposalError,
     AgentProposalWorker,
+    ProposalRefused,
     artifact_resolution_record,
     enqueue_artifact_resolution,
     enqueue_resolution,
@@ -67,7 +71,7 @@ from .agent_proposals import (
 )
 from .auth import authenticate, install_bootstrap_devices, retire_guessable_internal_tokens
 from .auth_limits import AuthFailureLimiter
-from . import app_sign_in, web_logins
+from . import app_sign_in, web_logins, web_proposals
 from .build_inputs import (
     BuildInputError,
     latest_build_input_snapshot,
@@ -145,7 +149,7 @@ from .pdf_delta import DELTA_MEDIA_TYPE
 from .operations import OperationConflict, apply_batch, latest_device_sequence, latest_sequence
 from .proposal_previews import ProposalPreviewError, ProposalPreviewTimeout, proposal_preview_record
 from .proposal_renders import dispatch_accepted_pdf_rebuilds_for_render_check
-from . import memory_report
+from . import memory_report, server_admin
 from .reader_plans import ReaderPlanError, ReaderPlans
 from .request_waits import BatchedLookups, DedicatedJobs, HeldRequests, ServerStopping, held, release_session
 from .sync_state_waits import CAPABILITY as SYNC_STATE_WAIT_CAPABILITY
@@ -159,6 +163,7 @@ from .schemas import (
     AnnotationAnchorJobRecord,
     ArtifactProposalResolutionRecord,
     ArtifactProposalResolutionRequest,
+    WebProposalDecisionRequest,
     BatchResult,
     BuildInputSnapshotRecord,
     BuildInputSnapshotRequest,
@@ -418,10 +423,13 @@ SERVER_CAPABILITIES = [
     AGENT_NOTE_CLAIMS_CAPABILITY,
     # A conversation responsible for a topic: /v1/agent-notes/owners (a scoped reply listener).
     AGENT_NOTE_OWNERS_CAPABILITY,
-    # The user's answering rules from the Library note agent-note-rules.md: GET /v1/agent-notes/rules.
+    # The user's answering rules from the Library notes: GET /v1/agent-notes/rules.
     AGENT_NOTE_RULES_CAPABILITY,
     # The user's Mental Model from the Library note mental-model.md: GET /v1/mental-model.
     MENTAL_MODEL_CAPABILITY,
+    # GET /v1/agent-notes/rules serves the fixed part of mental-model.md (the answering rules and the user's own
+    # words), part "fixed"; agent-note-rules.md only while the Mental Model note has no fixed part.
+    MENTAL_MODEL_FIXED_PART_CAPABILITY,
     # The user chooses which agent answers a note's replies: PUT /v1/agent-notes/{id}/answer-by,
     # answer_by and candidates in GET /v1/agent-notes/{id}/listening.
     AGENT_NOTE_ANSWER_BY_CAPABILITY,
@@ -434,6 +442,10 @@ SERVER_CAPABILITIES = [
     AGENT_NOTE_CHANGES_CAPABILITY,
     # The web app at /app/ and its username-and-password sign-in, /v1/web/* (protocol/web-app.md).
     web_logins.CAPABILITY,
+    # A Library PDF's pending agent proposals read from its current sources, and Accept/Reject of them
+    # by a client without the sources: /v1/agent-proposals, /v1/agent-proposal-decisions
+    # (protocol/web-proposals.md).
+    web_proposals.CAPABILITY,
     # Apps sign in with the same username and password and get their own device tokens; invites,
     # the connect page /app/connect.html, the list of signed-in devices (protocol/app-sign-in.md).
     app_sign_in.CAPABILITY,
@@ -581,6 +593,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # credentials load now, and only then is push_fcm_v1 advertised.
     push = PushService(active_settings, database)
     capabilities = [*SERVER_CAPABILITIES, *push.capabilities, "problem_reports_v1", app_updates.CAPABILITY]
+    # Live pages through the server (protocol/html-live-pages.md 6): only for the hosts the operator allowed
+    # this Library; announced only then.
+    from . import live_page_views
+    live_page_hosts = dict(active_settings.live_page_proxy_hosts).get(active_settings.library_id, ())
+    if live_page_hosts:
+        capabilities.append(live_page_views.CAPABILITY)
+        capabilities.append(live_page_views.CHECK_CAPABILITY)
     standalone_validations = StandaloneValidations(active_settings, object_store, database.session_factory)
     proposal_worker = AgentProposalWorker(active_settings, database.session_factory, object_store)
     # Answers of the Library listings, each kept while the Library's change key
@@ -899,7 +918,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     {
                         "trace_id": getattr(request.state, "trace_id", ""),
                         "method": request.method,
-                        "route": request.url.path,
+                        "route": live_page_views.logged_path(request.url.path),
                         "status": error.status_code,
                         "error_code": "internal_error_text_withheld",
                         "error": f"{type(cause).__name__}: {cause}",
@@ -951,7 +970,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         {
                             "trace_id": trace_id,
                             "method": request.method,
-                            "route": request.url.path,
+                            "route": live_page_views.logged_path(request.url.path),
                             "target": request.query_params.get("target", ""),
                             "status": 500,
                             "error_code": "unhandled_exception",
@@ -974,7 +993,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "trace_id": trace_id,
                     "device_id": getattr(request.state, "device_id", ""),
                     "method": request.method,
-                    "route": request.url.path,
+                    "route": live_page_views.logged_path(request.url.path),
                     "target": request.query_params.get("target", ""),
                     "status": response.status_code,
                     "duration_ms": round(max(0.0, time.monotonic() - started - held_seconds) * 1000, 3),
@@ -1239,6 +1258,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         username_of=report_username,
     )
 
+    # The server's admin page (protocol/server-admin.md): every Library, its people and devices.
+    server_admin.register_server_admin_routes(app, settings=active_settings, public_base_url=invite_base_url)
+
     # Android app updates (protocol/app-updates.md): this Library's own channel, in its own state folder.
     app_updates.register_app_update_routes(
         app,
@@ -1344,6 +1366,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agents = getattr(app.state, "server_agents", None)
         if agents is not None and agents.enabled:
             served.append(SERVER_AGENTS_CAPABILITY)
+        # The admin page (protocol/server-admin.md): only the server's own Library, with an admin token set.
+        if active_settings.admin_token_sha256 and getattr(app.state, "server_owner", True):
+            served.append(server_admin.CAPABILITY)
         return served
 
     @app.get("/v1/health", response_model=HealthResponse)
@@ -2978,6 +3003,94 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             session.rollback()
             raise HTTPException(status_code=409, detail=str(error)) from error
 
+    def live_page_refusal(status: int, error: Exception) -> JSONResponse:
+        return JSONResponse(status_code=status, content={"detail": str(error), "error_code": error.error_code})
+
+    @app.post("/v1/live-pages/view")
+    def post_live_page_view(request: dict, _device: Device = Depends(current_device),
+                            session: Session = Depends(session_dependency)) -> dict:
+        """A view of a live page of this Library through the server (protocol/html-live-pages.md 6.1)."""
+        from .html_pages import list_pages
+        address, path = (request.get("url"), request.get("path")) if isinstance(request, dict) else (None, None)
+        pages = list_pages(session, object_store)["pages"]
+        try:
+            return live_page_views.open_view(pages, active_settings.library_id, live_page_hosts, address,
+                                             path=path)
+        except live_page_views.LivePageViewError as error:
+            return live_page_refusal(error.status, error)
+
+    @app.post("/v1/live-pages/check")
+    async def post_live_page_check(request: dict, _device: Device = Depends(current_device),
+                                   session: Session = Depends(session_dependency)):
+        """Whether the server reaches the Library's live pages (protocol/html-live-pages.md 6.5)."""
+        from .html_pages import list_pages
+        urls = request.get("urls") if isinstance(request, dict) else None
+        pages = (await run_in_threadpool(list_pages, session, object_store))["pages"]
+        try:
+            return await live_page_views.check_pages(
+                pages, active_settings.library_id, live_page_hosts, urls,
+                transport=getattr(app.state, "live_page_transport", None))
+        except live_page_views.LivePageViewError as error:
+            return live_page_refusal(error.status, error)
+
+    @app.post("/v1/live-pages")
+    def post_live_page(request: dict, _device: Device = Depends(current_device),
+                       session: Session = Depends(session_dependency)) -> dict:
+        """Adds a live page to a source folder: the stub of html-live-pages.md 1 (6.3)."""
+        from .html_pages import HtmlPageError, list_pages, set_pages
+        if active_settings.docs_root is None:
+            raise HTTPException(status_code=503, detail="Library projects are not configured")
+        try:
+            path, content = live_page_views.new_page(request, list_pages(session, object_store)["pages"])
+        except live_page_views.LivePageViewError as error:
+            return live_page_refusal(error.status, error)
+        if content is None:
+            page = next(item for item in list_pages(session, object_store)["pages"] if item["path"] == path)
+            return {"path": path, "link": "thoughts-html:" + path, "page": page, "existing": True}
+        try:
+            record = object_store.put_bytes(session, content, "text/html")
+            with worktree_lock(active_settings.worktree_root):
+                result = set_pages(session, object_store, active_settings.docs_root, {
+                    "operation_id": str(uuid.uuid4()), "folder": request["folder"],
+                    "changes": [{"path": path, "sha256": record.sha256, "base_sha256": None}]})
+        except HtmlPageError as error:
+            session.rollback()
+            conflict = error.error_code in {"html_page_changed", "html_page_object_unavailable"}
+            return live_page_refusal(409 if conflict else 422, error)
+        page = next((item for item in result["pages"] if item["path"] == path), {"path": path})
+        return {"path": path, "link": "thoughts-html:" + path, "page": page, "existing": False}
+
+    @app.get("/live/{token}", include_in_schema=False)
+    def live_page_root(token: str) -> Response:
+        return RedirectResponse(f"{live_page_views.PREFIX}{token}/", status_code=308)
+
+    @app.api_route("/live/{token}/{rest:path}", include_in_schema=False,
+                   methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    async def live_page(token: str, rest: str, request: Request) -> Response:
+        """A view of a live page (protocol/html-live-pages.md 6.2): its token is the key, no device token."""
+        view = live_page_views.VIEWS.get(token)
+        if view is None or view.library != active_settings.library_id:
+            return Response(live_page_views.message_page(
+                "This view of a live page has ended", "Open the live page again from Thoughts."),
+                status_code=404, headers=live_page_views.sealed_headers("text/html; charset=utf-8"))
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=live_page_views.preflight_headers())
+        if rest == live_page_views.BRIDGE_NAME:
+            return Response(live_page_views.bridge_script(),
+                            headers=live_page_views.sealed_headers("text/javascript; charset=utf-8"))
+        # The page's own spelling of its path (percent-escapes kept), after /live/<token>/.
+        raw = request.scope.get("raw_path") or request.url.path.encode()
+        rest = raw.decode("latin-1")[len(live_page_views.PREFIX) + len(token) + 1:]
+        body = b"" if request.method in {"GET", "HEAD"} else await request.body()
+        if len(body) > live_page_views.MAX_REQUEST_BYTES:
+            return Response(b"Request body is too large", status_code=413,
+                            headers=live_page_views.sealed_headers("text/plain; charset=utf-8"))
+        asked = {name.lower(): value for name, value in request.headers.items()}
+        status, headers, data = await live_page_views.fetch(
+            view, request.method, rest, request.url.query, asked, body,
+            transport=getattr(app.state, "live_page_transport", None))
+        return Response(data, status_code=status, headers=headers)
+
     @app.post("/v1/documents/register")
     def register_library_document(
         request: DocumentRegistrationRequest,
@@ -3660,6 +3773,69 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (AgentProposalError, IntegrityError) as error:
             session.rollback()
             raise HTTPException(status_code=409, detail=str(error)) from error
+
+    # ---- A Library PDF's pending proposals for clients without sources (protocol/web-proposals.md)
+
+    def proposal_refusal(status_code: int, code: str, detail: str, **extra) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"detail": detail, "error_code": code, **extra})
+
+    @app.get("/v1/agent-proposals/summary")
+    def agent_proposal_summary(
+        _device: Device = Depends(current_device),
+        session: Session = Depends(session_dependency),
+    ) -> dict:
+        counts = web_proposals.proposal_counts(session, object_store)
+        return {"documents": [{"filename": name, "pending": count} for name, count in counts.items()]}
+
+    @app.get("/v1/agent-proposals")
+    def agent_proposals_of_document(
+        filename: str = Query(min_length=5, max_length=255, pattern=r"^[^/\\]+\.pdf$"),
+        _device: Device = Depends(current_device),
+        session: Session = Depends(session_dependency),
+    ):
+        try:
+            return web_proposals.document_proposals(session, object_store, filename)
+        except web_proposals.DecisionRefused as error:
+            return proposal_refusal(404, error.code, error.message)
+
+    @app.post("/v1/agent-proposal-decisions", response_model=AgentProposalResolutionRecord)
+    def decide_agent_proposals(
+        request: WebProposalDecisionRequest,
+        device: Device = Depends(current_device),
+        session: Session = Depends(session_dependency),
+    ):
+        try:
+            job = web_proposals.enqueue_decision(session, object_store, device.id, request)
+        except web_proposals.DecisionRefused as error:
+            session.rollback()
+            return proposal_refusal(404 if error.code == web_proposals.DOCUMENT_NOT_FOUND else 409,
+                                    error.code, error.message)
+        except ProposalRefused as error:
+            session.rollback()
+            return proposal_refusal(409, error.code, str(error), proposal_id=error.proposal_id)
+        except DeviceSequenceAssigned as error:
+            session.rollback()
+            return device_sequence_rejection(session, device.id, error)
+        except IntegrityError:
+            session.rollback()
+            return proposal_refusal(409, web_proposals.REQUEST_CONFLICT,
+                                    "this operation ID or device sequence was already used")
+        try:
+            resolved = proposal_worker.run_synchronously(job.id)
+        except SourceInfrastructureError as error:
+            session.rollback()
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        if resolved.status == "failed":
+            detail = resolved.error or "proposal decision failed"
+            code = detail.split(":", 1)[0] if ":" in detail else ""
+            known = {web_proposals.SOURCE_CHANGED, MOVE_INCOMPLETE, MOVE_AMBIGUOUS}
+            match = re.search(r"\(([a-z_]+)\): ", detail)
+            if code not in known and match is not None:
+                code = match.group(1)
+            elif code not in known:
+                code = "decision_failed"
+            return proposal_refusal(409, code, detail)
+        return resolved
 
     @app.post("/v1/standalone-validations", response_model=StandaloneValidationRecord)
     def validate_standalone(

@@ -72,7 +72,7 @@ export function pageTitle(page) {
   return String(page?.path || "").split("/").pop().replace(/\.html$/i, "");
 }
 
-function documentItem(doc, { publications, counts, unpublished }) {
+function documentItem(doc, { publications, counts, proposalCounts, unpublished }) {
   const pub = publications.get(doc.filename);
   const pages = pub?.metadata?.page_count || doc.page_count || 0;
   return {
@@ -84,6 +84,8 @@ function documentItem(doc, { publications, counts, unpublished }) {
     unpublished,
     pages,
     cards: counts.get(doc.filename) || 0,
+    // Pending agent proposals in the document's sources (web-proposals.md), when the server says.
+    proposals: proposalCounts?.get(doc.filename) || 0,
     updated: parseIso(pub?.source_modified_at || pub?.published_at),
     archived: !!pub?.metadata?.archived,
     // An unpublished document's PDF has left the Library (the desktop does not open it either).
@@ -135,18 +137,21 @@ function summarize(id, name, items, extra = {}) {
     documents: items.filter((item) => item.kind === "document").length,
     pages: published.reduce((sum, item) => sum + (item.pages || 0), 0),
     cards: items.reduce((sum, item) => sum + (item.cards || 0), 0),
+    proposals: items.reduce((sum, item) => sum + (item.proposals || 0), 0),
     updated: items.reduce((latest, item) => (item.updated != null && (latest == null || item.updated > latest) ? item.updated : latest), null),
   };
 }
 
 /**
- * The Library as rows: [{id, name, groups: [{key, label, items}], documents, pages, cards, updated}]
- * for each Project by name, then "Other PDFs" (PDFs no Project lists) when there are any.
- * `data` has projects, publications (Map filename -> entry), cards and pages (the folders' web pages).
+ * The Library as rows: [{id, name, groups: [{key, label, items}], documents, pages, cards, proposals,
+ * updated}] for each Project by name, then "Other PDFs" (PDFs no Project lists) when there are any.
+ * `data` has projects, publications (Map filename -> entry), cards, pages (the folders' web pages)
+ * and proposalCounts (Map filename -> pending agent proposals; optional).
  */
 export function libraryTree(data) {
   const publications = data.publications || new Map();
   const counts = cardCounts(data.cards);
+  const proposalCounts = data.proposalCounts || new Map();
   const pagesByFolder = new Map();
   for (const page of data.pages || []) {
     if (!page?.path || !page.folder) continue;
@@ -163,7 +168,7 @@ export function libraryTree(data) {
         if (!doc?.filename || seen.has(doc.filename)) continue;
         seen.add(doc.filename);
         listed.add(doc.filename);
-        items.push(documentItem(doc, { publications, counts, unpublished: unpublished || doc.published === false }));
+        items.push(documentItem(doc, { publications, counts, proposalCounts, unpublished: unpublished || doc.published === false }));
       }
     }
     for (const folder of projectFolders(project)) for (const page of pagesByFolder.get(folder) || []) items.push(pageItem(page));
@@ -171,7 +176,7 @@ export function libraryTree(data) {
   }
   projects.sort((a, b) => compareNames(a.name, b.name));
   const others = [...publications.values()].filter((pub) => pub?.filename && !listed.has(pub.filename))
-    .map((pub) => documentItem({ filename: pub.filename, name: pub.metadata?.display_name, imported: true }, { publications, counts, unpublished: false }));
+    .map((pub) => documentItem({ filename: pub.filename, name: pub.metadata?.display_name, imported: true }, { publications, counts, proposalCounts, unpublished: false }));
   if (others.length) {
     const other = summarize("other-pdfs", projects.length ? "Other PDFs" : "PDFs", others, { other: true });
     // No Project: one list, without group names.

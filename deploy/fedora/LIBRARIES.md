@@ -79,6 +79,8 @@ sudo runuser -u thoughts -- bash -c 'set -a; . /etc/thoughts/server.env; set +a
 
 or `POST /v1/apps/invites` from any of the Library's apps. The old password keeps working until the new link is used. Once the person has signed in, delete the file: `sudo shred -u /root/thoughts-library-sam-invite.txt`. The person sees and signs out their devices in the apps (`GET /v1/apps/devices`).
 
+The same, without a shell: Thoughts Web's admin page (`/app/admin.html`, protocol/server-admin.md) lists every Library with its numbers, sets a login's password, makes a new sign-in link, adds, rotates and revokes device tokens, and makes a new person's Library. It needs the admin token (`sudo /srv/thoughts/venv/bin/thoughts-admin admin-token --env-file /etc/thoughts/server.env`, then `sudo systemctl restart thoughts-api`).
+
 ## Hand the person their tokens (fallback)
 
 For apps that cannot sign in with a username yet (older releases), create the Library without `--login` and hand out device tokens. Print one token at a time:

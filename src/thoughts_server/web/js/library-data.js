@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
 // The Library as this client reads it: the Project catalogue (GET /v1/library/projects), the
-// current PDFs (GET /v2/library publications), the folders' web pages (GET /v1/html-pages) and the
+// current PDFs (GET /v2/library publications), the folders' web pages (GET /v1/html-pages), the
+// pending agent proposals per PDF (GET /v1/agent-proposals/summary, web-proposals.md) and the
 // records (GET /v1/projections: review cards, review events, exclusions, document feedback). Loaded once and kept for a minute; records this
 // client writes are added locally at once, so folds see them before the next load.
 
 import { ApiError, getJson } from "./api.js";
+import { fetchProposalCounts } from "./proposals.js";
 
 const FRESH_MS = 60000;
 
@@ -19,6 +21,7 @@ class LibraryData {
     this.events = [];
     this.exclusions = [];
     this.feedback = [];
+    this.proposalCounts = new Map(); // filename -> pending agent proposals
     this.loadedAt = 0;
     this.loading = null;
     this.listeners = new Set();
@@ -33,7 +36,8 @@ class LibraryData {
 
   reset() {
     this.projects = []; this.publications = new Map(); this.pages = []; this.cards = []; this.events = []; this.exclusions = [];
-    this.feedback = []; this.loadedAt = 0; this.loading = null; this.localEvents.clear(); this.localFeedback.clear();
+    this.feedback = []; this.proposalCounts = new Map(); this.loadedAt = 0; this.loading = null;
+    this.localEvents.clear(); this.localFeedback.clear();
   }
 
   /** Loads everything unless it is fresh; `force` always asks the server. */
@@ -41,7 +45,7 @@ class LibraryData {
     if (!force && this.loaded && Date.now() - this.loadedAt < FRESH_MS) return Promise.resolve(this);
     if (this.loading) return this.loading;
     this.loading = (async () => {
-      const [catalogue, library, projections, listing] = await Promise.all([
+      const [catalogue, library, projections, listing, proposalCounts] = await Promise.all([
         getJson("/v1/library/projects").catch((error) => {
           // A server without Library projects (503) still has PDFs and cards.
           if (error instanceof ApiError && (error.status === 503 || error.status === 404)) return { projects: [], error };
@@ -51,7 +55,10 @@ class LibraryData {
         getJson("/v1/projections"),
         // Web pages are a part of the Library list only: without them it still opens.
         getJson("/v1/html-pages").catch(() => ({ pages: [] })),
+        // So are the proposal counts (a server without them answers null).
+        fetchProposalCounts().catch(() => null),
       ]);
+      this.proposalCounts = proposalCounts || new Map();
       this.projects = catalogue.projects || [];
       this.projectsError = catalogue.error || null;
       this.publications = new Map((library.publications || []).map((p) => [p.filename, p]));
@@ -90,6 +97,20 @@ class LibraryData {
     return this.loading;
   }
 
+  /** The current PDFs again (GET /v2/library), e.g. to see a rebuilt PDF arrive. */
+  async refreshPublications() {
+    const library = await getJson("/v2/library");
+    this.publications = new Map((library.publications || []).map((p) => [p.filename, p]));
+    this.emit();
+    return this.publications;
+  }
+
+  setProposalCount(filename, count) {
+    if ((this.proposalCounts.get(filename) || 0) === count) return;
+    if (count) this.proposalCounts.set(filename, count); else this.proposalCounts.delete(filename);
+    this.emit();
+  }
+
   addLocalEvent(event) {
     this.localEvents.set(event.event_id, event);
     this.events.push(event);
@@ -97,9 +118,16 @@ class LibraryData {
   }
 
   putLocalFeedback(record) {
-    this.localFeedback.set(record.feedback_id, record);
-    this.feedback = this.feedback.filter((f) => f.feedback_id !== record.feedback_id);
-    if (!record.deleted) this.feedback.push(record);
+    this.putLocalFeedbackBatch([record]);
+  }
+
+  putLocalFeedbackBatch(records) {
+    const ids = new Set(records.map((record) => record.feedback_id));
+    this.feedback = this.feedback.filter((f) => !ids.has(f.feedback_id));
+    for (const record of records) {
+      this.localFeedback.set(record.feedback_id, record);
+      if (!record.deleted) this.feedback.push(record);
+    }
     this.emit();
   }
 

@@ -378,6 +378,55 @@ def test_withdrawing_either_half_withdraws_the_move(client, settings, auth_heade
             assert row is not None and row.payload["status"] == "withdrawn", (identifier, row and row.payload)
 
 
+@pytest.mark.parametrize("half", ["cut", "paste"])
+def test_accepting_either_half_accepts_the_move(client, settings, auth_headers, agent, half):
+    """accept-proposal (4 Dec 2026): an agent the user told to apply a move accepts it as the user's Accept,
+    both halves at once, wherever the other half is; the server records both as accepted."""
+    sources = {A: ORIGIN, B: DESTINATION}
+    seed(client, auth_headers, sources)
+    linked(agent, A)
+    assert agent.run(move())["accepted"]
+    path, other = (A, B) if half == "cut" else (B, A)
+    current = text_of(client, settings, path)
+    accepted = agent.run({"command": "accept-proposal", "source": path, "expected_source_sha256": sha(current.encode()),
+                          "proposal_id": f"{MOVE}.{half}", "explanation": "go ahead and apply it",
+                          "conversation_id": CONVERSATION, "request_id": str(uuid.uuid4())})
+    assert accepted["accepted"], accepted
+    assert accepted["state"] == "proposal_accepted" and accepted["other_source"] == other
+    assert set(accepted["accepted_proposal_ids"]) == {CUT, PASTE}
+    texts = {name: text_of(client, settings, name) for name in sources}
+    assert all("agentProposedEdit" not in text for text in texts.values()), texts
+    start, _end = tex_markers()
+    assert start not in texts[A] and start in texts[B]
+    assert sorted((item["proposal_id"], item["outcome"]) for item in accepted["proposal_decisions"]) == [
+        (CUT, "matched"), (PASTE, "matched")]
+    with client.app.state.database.session_factory() as session:
+        for identifier in (CUT, PASTE):
+            row = session.get(Entity, ("proposal", "proposals", identifier))
+            assert row is not None and row.payload["status"] == "accepted", (identifier, row and row.payload)
+
+
+def test_accepting_a_proposal_applies_its_text(client, settings, auth_headers, agent):
+    seed(client, auth_headers, {A: ORIGIN})
+    current = text_of(client, settings, A)
+    created = agent.run({"command": "create-proposal", "source": A, "expected_source_sha256": sha(current.encode()),
+                         "start_line": 1, "end_line": 2, "replacement": "A clearer first line.\n", "explanation": "Clearer.",
+                         "conversation_id": CONVERSATION, "request_id": str(uuid.uuid4())})
+    assert created["accepted"], created
+    proposed = text_of(client, settings, A)
+    accepted = agent.run({"command": "accept-proposal", "source": A, "expected_source_sha256": sha(proposed.encode()),
+                          "proposal_id": created["proposal_id"], "explanation": "accept it yourself",
+                          "conversation_id": CONVERSATION, "request_id": str(uuid.uuid4())})
+    assert accepted["accepted"] and accepted["state"] == "proposal_accepted", accepted
+    assert text_of(client, settings, A) == "A clearer first line.\n" + ORIGIN.split("\n", 1)[1]
+    assert accepted["user_request"] == "accept it yourself"
+    # Decided: accepting it again finds nothing.
+    again = agent.run({"command": "accept-proposal", "source": A, "expected_source_sha256": sha(text_of(client, settings, A).encode()),
+                       "proposal_id": created["proposal_id"], "explanation": "again", "conversation_id": CONVERSATION,
+                       "request_id": str(uuid.uuid4())})
+    assert not again["accepted"]
+
+
 def test_withdrawing_a_move_within_one_source_restores_it(client, settings, auth_headers, agent):
     seed(client, auth_headers, {A: ORIGIN})
     linked(agent, A)

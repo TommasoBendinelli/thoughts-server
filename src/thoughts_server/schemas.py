@@ -1782,6 +1782,32 @@ class ArtifactProposalResolutionRequest(BaseModel):
         )
 
 
+class WebProposalIdentity(BaseModel):
+    """A pending proposal exactly as GET /v1/agent-proposals showed it (protocol/web-proposals.md 3)."""
+
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9._:-]{0,127}$")
+    source_file: str = Field(min_length=1, max_length=1024)
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    wrapper_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class WebProposalDecisionRequest(BaseModel):
+    """POST /v1/agent-proposal-decisions: Accept or Reject proposals of one Library PDF."""
+
+    operation_id: str = Field(min_length=1, max_length=64)
+    device_sequence: int = Field(ge=1, le=DEVICE_SEQUENCE_MAX)
+    filename: str = Field(min_length=5, max_length=255, pattern=r"^[^/\\]+\.pdf$")
+    action: Literal["accept", "reject"]
+    proposals: list[WebProposalIdentity] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def unique_proposals(self) -> WebProposalDecisionRequest:
+        identifiers = [proposal.id for proposal in self.proposals]
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError("a proposal decision names a proposal twice")
+        return self
+
+
 class AgentProposalUndoRequest(BaseModel):
     operation_id: str = Field(min_length=1, max_length=64)
     device_sequence: int = Field(ge=1, le=DEVICE_SEQUENCE_MAX)

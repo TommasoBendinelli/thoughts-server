@@ -55,6 +55,8 @@ Importing a PDF from a URL into a Project (`POST /v1/library/url-imports`, capab
 
 The web app at `/app/` and its username-and-password sign-in (`/v1/web/login`, `/v1/web/session`, `/v1/web/logout`, `/v1/web/password`, capability `web_app_v1`) are specified in `web-app.md`.
 
+Listing and deciding a Library PDF's pending agent proposals without a copy of its sources (`GET /v1/agent-proposals/summary`, `GET /v1/agent-proposals`, `POST /v1/agent-proposal-decisions`, capability `web_proposal_decisions_v1`: the server applies the decision as for a phone, refusing it with `source_changed` when the source changed since the list was read) is specified in `web-proposals.md`.
+
 Signing in the desktop and phone apps with the same username and password (`POST /v1/apps/sign-in`: the server issues the app its own device tokens), invites that let a new person choose their own password (`POST /v1/apps/invites`, the connect page `/app/connect.html`, `thoughts://connect`), and the list of signed-in devices with Sign Out (`GET /v1/apps/devices`, `POST /v1/apps/devices/{device_id}/sign-out`), capability `app_sign_in_v1`, are specified in `app-sign-in.md`.
 
 Publishing and unpublishing Project documents (Library-project action `set_document_published`; cards of unpublished documents are not offered for review) is specified in `project-document-publication.md`.
@@ -75,6 +77,8 @@ Shared Projects between two Libraries on the same server (capability `project_li
 Server agents (capability `server_agents_v1`: a page with `origin.where: "server"` starts an agent session on the server, on the person's own Anthropic API key, with only Thoughts tools on their own Library and spending caps; `/v1/agent-settings` for the key, model and caps) are specified in `server-agents.md`.
 
 A Library's own channel of Android app builds (`/v1/app-updates/android`, capability `app_updates_v1`: a device of the Library uploads an APK built with its own settings, every device of the same Library lists and downloads it, no other Library sees it; the newest 3 builds are kept) is specified in `app-updates.md`.
+
+The server admin page (`/app/admin.html`, `/v1/admin/`, capability `server_admin_v1`: with a separate admin token whose SHA-256 is `THOUGHTS_ADMIN_TOKEN_SHA256`, the person who runs the server sees every Library's numbers, sets passwords, makes sign-in links and device tokens, revokes devices and makes new people's Libraries; only the server's own Library answers) is specified in `server-admin.md`.
 
 Review drafts (`/v1/review-drafts`, capability `review_drafts_v1`: the before step of a review card being answered, its tags and note, shared between the user's devices as it is filled in, with a changes long poll that answers within a second of another device's write; not part of the Library, never in `/v1/changes`, kept 30 days) are specified in `review-drafts.md`.
 

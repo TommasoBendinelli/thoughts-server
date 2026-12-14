@@ -54,7 +54,8 @@ class SourceFolderAliasMiddleware:
         self.database_url = database_url
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http":
+        # A view of a live page (/live/...) carries another site's paths and bodies: never the Library's.
+        if scope.get("type") != "http" or scope.get("path", "").startswith("/live/"):
             await self.app(scope, receive, send)
             return
         pairs = names.pairs_for_url(self.database_url)

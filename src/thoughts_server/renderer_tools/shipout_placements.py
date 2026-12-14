@@ -339,8 +339,17 @@ def compiler_content_regions(document, start, end, tag):
     return fragments
 
 
+# A glyph that has no Unicode text (a tie accent, OT1's stroke of \L) reads "(cid:N)": no letters.
+UNMAPPED_GLYPH = re.compile(r'\(cid:[0-9]+\)')
+# Letters that no decomposition takes to their base and that OT1 builds from other glyphs:
+# \"{\i} prints a dotless ı under the accent, \L a stroke over L. An accent TeX sets as a
+# glyph of its own reads as its spacing form, no letter; ˆ and ˇ alone are Unicode letters.
+FOLDED_LETTERS = str.maketrans({'ı': 'i', 'ȷ': 'j', 'ł': 'l', 'ˆ': None, 'ˇ': None})
+
+
 def normalized_text(value: str) -> str:
-    return ''.join(c for c in unicodedata.normalize('NFKD', value).casefold() if c.isalnum())
+    value = unicodedata.normalize('NFKD', UNMAPPED_GLYPH.sub('', value)).casefold().translate(FOLDED_LETTERS)
+    return ''.join(c for c in value if c.isalnum())
 
 
 def normalized_literal_text(value: str) -> str:

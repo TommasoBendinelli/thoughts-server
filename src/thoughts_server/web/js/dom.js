@@ -58,12 +58,13 @@ export function stateView({ title, text, error = false, loading = false, action 
     action ? h("div", { class: "actions" }, action) : null);
 }
 
-export function toast(message, kind = "") {
+export function toast(message, kind = "", duration = kind === "error" ? 6000 : 3500) {
   const host = document.getElementById("toasts");
   if (!host) return;
   const el = h("div", { class: "toast" + (kind ? " " + kind : "") }, message);
   host.append(el);
-  setTimeout(() => el.remove(), kind === "error" ? 6000 : 3500);
+  setTimeout(() => el.remove(), duration);
+  return el;
 }
 
 /** A modal <dialog>; resolves with the value given to close(value), or null when dismissed. */

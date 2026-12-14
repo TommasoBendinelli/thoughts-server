@@ -308,8 +308,10 @@ Capability: `"document_feedback_html_drawing_v1"`. Clients keep these drawings q
 upload them, until the server advertises it.
 
 An HTML attachment has no fixed layout to draw on: an interactive page changes with zoom, hidden
-series and page state. So a drawing there is made on a snapshot: the client takes a picture of the
-page as the user sees it, the user draws on the picture, and the picture is kept with the strokes.
+series and page state. So a drawing there is kept with a snapshot: a picture of the part of the page
+the strokes cover, taken without the strokes when the drawing is saved, and the strokes are
+normalized to it. The user draws on the page itself, over its whole length and scrolling as usual;
+clients before December 2026 took the picture of what was on screen first and drew on that.
 
 ```json
 {
@@ -325,7 +327,8 @@ page as the user sees it, the user draws on the picture, and the picture is kept
   },
   "drawing": {
     "strokes": [{"points": [[0.41, 0.22], [0.47, 0.25]]}],
-    "snapshot": {"object_sha256": "…", "media_type": "image/png", "width": 2400, "height": 1500}
+    "snapshot": {"object_sha256": "…", "media_type": "image/png", "width": 2400, "height": 1600,
+                 "page_rect": [0, 1250, 1200, 800], "page_size": [1200, 3000]}
   }
 }
 ```
@@ -333,13 +336,25 @@ page as the user sees it, the user draws on the picture, and the picture is kept
 - `drawing.snapshot` is required in an HTML attachment and refused on the PDF: `object_sha256` is
   an object the client uploaded first (`POST /v1/objects`), `media_type` is `image/png` or
   `image/jpeg`, and `width` and `height` are its size in pixels.
-- `drawing.strokes` are normalized to the snapshot (origin at its top left), not to the page.
+- `drawing.snapshot.page_rect` (optional): where the snapshot lies in the page, `[x, y, width,
+  height]` in CSS pixels of the page's document (origin at its top left, scrolled to the top), and
+  `page_size` (optional) the document's `[width, height]` then. Drawings made on a picture of the
+  screen have neither.
+- `drawing.strokes` are normalized to the snapshot (origin at its top left), not to the page; with
+  `page_rect` a point `[x, y]` is at `page_rect.x + x × page_rect.width`, `page_rect.y + y ×
+  page_rect.height` in the page.
 - The anchor is that of section 8 with the quote `"Drawing"`; `page_state.hash` is the page's
-  `location.hash` when the snapshot was taken.
-- Retention keeps the snapshot object as long as the record exists, deleted or not.
-- Like a drawing on the PDF it shows only while the page is `anchor.html_attachment.sha256`, and is
-  listed behind "N from earlier versions" otherwise. Clients show it as its snapshot with the strokes
-  on top, never drawn over the live page.
+  `location.hash` when the drawing was started. On a live page (a website) the anchor also has
+  `live: {"address": "…", "loaded_at": "…"}`, the page's address and when it was loaded, which stands
+  for its version.
+- A revision may change the snapshot (strokes added beyond it make a new picture of all of them);
+  the anchor does not change. Retention keeps the snapshot object of the record's current revision
+  as long as the record exists, deleted or not.
+- Like a drawing on the PDF it shows only while the page is `anchor.html_attachment.sha256` (and, on
+  a live page, the same load), and is listed behind "N from earlier versions" otherwise. On that
+  version, with `page_rect`, clients may show the strokes in place on the page, where they were
+  drawn; otherwise they show the snapshot with the strokes on top, laid on the page or apart, never
+  the strokes alone over a page they were not drawn on.
 - Agents read it as a drawing on that page; the connector can return the snapshot with the strokes.
 
 ## 11. Text boxes

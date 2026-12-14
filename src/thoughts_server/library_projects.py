@@ -377,7 +377,8 @@ def catalogue(session, root: Path, store, *, sources: bool = True, listing: set[
     from . import project_configuration as pc
     from .library_project_manifests import source_manifests
 
-    configurations = pc.canonical_projects(session, store)
+    manifest_records = {}
+    configurations = pc.canonical_projects(session, store, manifest_records=manifest_records)
     unavailable = set(session.scalars(select(SourceFile.path).where(SourceFile.deleted.is_(True))))
     saved = {e.entity_id: e for e in session.scalars(select(Entity).where(Entity.entity_type == TYPE))}
     retired = retired_filenames(session)
@@ -401,7 +402,11 @@ def catalogue(session, root: Path, store, *, sources: bool = True, listing: set[
         )
         configurations = [configuration for configuration in configurations if configuration["id"] in kept]
 
+    from .models import ReadingPublication
     components = {c["id"]: [] for c in configurations}
+    readings = {r.project_id: r for r in session.scalars(
+        select(ReadingPublication).where(ReadingPublication.project_id.in_(components.keys()))
+    )}
     from .source_folder_names import pairs
     # Artifacts built before the source-folder name migration name the old folders.
     renamed = pairs(session)
@@ -491,8 +496,7 @@ def catalogue(session, root: Path, store, *, sources: bool = True, listing: set[
                 missing = document.setdefault("missing_sources", [])
                 if document["source_file"] not in missing:
                     missing.append(document["source_file"])
-        from .models import ReadingPublication
-        reading = session.get(ReadingPublication, key)
+        reading = readings.get(key)
         if reading is not None:
             entry["target"] = reading.filename if reading.page_count else ""
             entry["reading_revision"] = reading.revision
@@ -508,7 +512,7 @@ def catalogue(session, root: Path, store, *, sources: bool = True, listing: set[
             document["project_start_page"] = first
             document["start_page"] = 1
             first += document.get("page_count", 0)
-        entry["source_manifests"] = source_manifests(session, store, entry)
+        entry["source_manifests"] = source_manifests(session, store, entry, source=manifest_records[key])
         entry["removed_identities"] = _removed_identities(session, configuration, data)
         # Every Project has a kind for its review cards (protocol/review-card-kinds.md 2.3).
         entry["review_kind"] = data.get("review_kind") if data.get("review_kind") in ("knowledge", "project") \

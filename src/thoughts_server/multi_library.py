@@ -23,7 +23,7 @@ import anyio
 from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
-from . import default_folder_segment
+from . import default_folder_segment, live_page_views
 from .auth import token_hash
 from .config import Settings
 from .database import create_database_engine
@@ -35,6 +35,8 @@ WEB_LOGIN_PATH = "/v1/web/login"
 # Requests that carry a username and no token: each goes to the Library that holds the username.
 SIGN_IN_PATHS = frozenset({WEB_LOGIN_PATH, "/v1/apps/sign-in"})
 WEB_LOGIN_MAX_BODY = 64 * 1024
+# The admin page's routes (server_admin.PREFIX): always the default Library's app.
+ADMIN_PREFIX = "/v1/admin/"
 # How often each request may look whether a registry file changed (a stat of two files).
 LIBRARY_CHECK_SECONDS = 2.0
 
@@ -321,6 +323,32 @@ class LibraryRouter:
         # POST /v1/apps/invites answers 409 for a username another Library holds (app_sign_in).
         for library_id, app in self.apps.items():
             app.state.login_elsewhere = partial(self.logins.elsewhere, library_id)
+        # The admin page (server_admin.py) is the server's own Library's; it reaches every Library from there.
+        from .server_admin import ServerAdmin
+
+        self.apps[self.default_library].state.server_admin = ServerAdmin(
+            self._admin_libraries, base=self.libraries[0], add_library=self.add_library_from_thread,
+            tokens_changed=self.directory.expire, logins_changed=self.logins.expire)
+
+    def _admin_libraries(self) -> list:
+        """The Libraries this process serves now, started ones only, for the admin page (server_admin.py)."""
+        from .libraries import library_names
+        from .server_admin import OWN_LIBRARY_NAME, AdminLibrary
+
+        try:
+            names = library_names()
+        except LibraryRegistryError:
+            names = {}
+        listed = []
+        for library_id, app in self.apps.items():
+            database = getattr(app.state, "database", None)
+            if database is None:
+                continue
+            default = library_id == self.default_library
+            name = names.get(library_id) or (OWN_LIBRARY_NAME if default else library_id)
+            listed.append(AdminLibrary(library_id, name, default, app.state.settings,
+                                       database.session_factory, app.state.object_store))
+        return listed
 
     async def _lifespan(self, receive, send) -> None:
         message = await receive()
@@ -444,6 +472,16 @@ class LibraryRouter:
             # A sign-in names its login and needs no token: one sent along (an app's old one) is
             # not what decides its Library.
             await self._web_login(scope, receive, send)
+            return
+        if scope["type"] == "http" and scope.get("path", "").startswith(ADMIN_PREFIX):
+            # The admin page's token is no device's: its routes are the server's own Library's.
+            await self.apps[self.default_library](scope, receive, send)
+            return
+        if scope["type"] == "http" and scope.get("path", "").startswith(live_page_views.PREFIX):
+            # A view of a live page carries no device token: its own token says whose Library made it.
+            view_token = live_page_views.token_of_path(scope["path"])
+            owner = live_page_views.VIEWS.library_of(view_token) if view_token else None
+            await self.apps[owner if owner in self.apps else self.default_library](scope, receive, send)
             return
         token = bearer_token(scope)
         library = self.default_library

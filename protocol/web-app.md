@@ -24,18 +24,106 @@ So the client has no inline scripts, loads nothing from another host, and talks 
 
 ## HTML pages
 
+The PDF viewer offers Like, Dislike and Comment… on a selection (Comment… where the server advertises
+`document_feedback_kinds_v1`), and Draw on its bar: the pen tools of a live page (colours, Eraser, Pan,
+Undo, Clear, Feedback…, Cancel, Save) over every page. Save sends one drawing per page drawn on
+(document-feedback.md 10, needs `document_feedback_drawing_v1`), and the viewer shows the drawings made
+on the version on screen, from any app; tapping one shows its feedback, star and Delete. A Shift tap
+(Shift pressed and let go on its own within 800 ms, with no other key, click or wheel turn meanwhile) is
+Draw, and the next one Save, or the end of drawing when nothing was drawn; Shift held, or with a click or a
+key, stays plain Shift. Only where drawings can be saved, and only in the viewer in front.
+
 The PDF viewer makes a page's web links (opened in a new tab) and `thoughts-html:` links clickable. A
 `thoughts-html:` link opens the folder's page (`GET /v1/html-pages?folder=`, html-pages.md; the PDF's own
 `source_resources` when the list lacks it):
 
 - A live page (`live_url`, or a `thoughts-live-page` meta element in its HTML; html-live-pages.md) opens
-  its address in a new browser tab (`target=_blank`, `rel=noopener noreferrer`), since the policy above
-  forbids framing another origin. The first time for an origin the app asks "This page loads <origin>
-  from the network. Open it?" (Open / Cancel) and remembers Open in this browser's `localStorage`
-  (`thoughts.web.live_page_origins`); then it says "Opened in a new tab".
+  through the server where it advertises `live_page_views_v1` (html-live-pages.md 6): in a full-window
+  frame of the server's `/live/<view>/` address with a bar (title, "Live · <address>", Draw, Feedback, Reload,
+  Open directly, Close) and Like, Dislike, Comment… on a selection, each with the feedback editor above. Without it, or when the
+  server does not show that host, it opens its address in a new browser tab (`target=_blank`,
+  `rel=noopener noreferrer`), since the policy above forbids framing another origin. Either way, the
+  first time for an origin the app asks "This page loads <origin> from the network. Open it?" (Open /
+  Cancel) and remembers Open in this browser's `localStorage` (`thoughts.web.live_page_origins`); a tab
+  then says "Opened in a new tab".
+- Draw opens the pen tools. Draw with a mouse, pen or touch, and scroll with the wheel or Pan.
+  Save adds the drawing to Feedback. Without a PDF or server support, Download saves a PNG instead.
+  A Shift tap, heard by Thoughts Web or by the page, is Draw and the next one Save, as on a PDF (where
+  drawings can be saved; never a Download).
+- `/app/?url=<address>` (or `/app/?<address>`, the address as typed after the `?`) opens that address as a
+  live page once signed in (html-live-pages.md 6.4).
 - An embedded page, a snapshot included, is shown in a frame with an empty `sandbox` (no scripts, its own
   origin) whose policy is the app's, so nothing loads from the network; the bar says it is shown without its
   scripts, or which address and time a snapshot is of. Pages over 25 MB are left to the apps.
+
+## Open in Thoughts Desktop
+
+The PDF viewer bar has "Open in Thoughts Desktop" ("Open in Desktop" on a narrow window; none on a phone
+or a touch-only tablet). It links the document, at the page on screen, in the form the Mac and Windows
+apps open and the server's `GET /open/document/{document_id}` page offers:
+
+    thoughts://open/document/<document_id>?page=<N>&first=1&version=<sha256>
+
+`document_id` is the publication's (`GET /v2/library`), else the Project catalogue's; `version` is the
+SHA-256 of the PDF on screen, so an app whose copy is another version opens page N with a note that the
+pagination may have changed. Without both the link is not shown. A browser with no app for `thoughts:`
+does nothing; when the page keeps the focus 1.5 s after the click, the app says Thoughts Desktop is
+needed on this computer, signed in to this Library.
+
+## Agent proposals
+
+Where the server advertises `web_proposal_decisions_v1` (web-proposals.md), the app shows and decides
+pending agent edit proposals; without it nothing about proposals is shown.
+
+- The Library list says "N proposals" on a document's row (and the sum on its Project's row), from
+  `GET /v1/agent-proposals/summary`. Clicking it opens the document with its proposals.
+- The viewer bar has "Proposals (N)" while the document has any. It opens a panel beside the PDF (over it
+  on a narrow window), read from `GET /v1/agent-proposals?filename=`: per proposal its file and line,
+  when it was made, its explanation, "By <conversation>" (a Claude Code session opens in a new tab), and
+  the changed words in one of three views remembered in `localStorage` (`thoughts.web.proposals.view`):
+  Inline (removed words struck through in red, added words in green; long unchanged runs fold to "…"),
+  Side by side (Original and Proposed), and LaTeX (the source text exactly). Inline and Side by side show
+  TeX's escaped characters as the PDF does. Proposals whose markup cannot be decided here are listed with
+  their file and line, to be fixed on the Mac.
+- While the panel is open, the PDF marks each proposal's text (`places`) in purple; clicking a mark
+  scrolls to its proposal, and Show in PDF does the opposite.
+- Accept and Reject decide one proposal; Accept all and Reject all (after a confirmation) send every
+  listed proposal in one request. A decision is `POST /v1/agent-proposal-decisions`, under the outbox's
+  `navigator.locks` lock "thoughts-web-outbox" so it does not race the outbox for a device sequence; it is
+  never queued offline. After it the list is loaded again and the panel says what happens to the PDF:
+  "The PDF already shows the accepted text." (`render_impact` `anchor_only`), or "The PDF is being
+  rebuilt…" and, once `/v2/library` has a new version of the PDF (checked every 4 s for up to 6 minutes),
+  "The rebuilt PDF is ready. Show it", which opens it. Undo calls
+  `POST /v1/agent-proposal-resolutions/{operation_id}/undo`.
+- When the source changed since the list was loaded (`source_changed`), nothing is decided: the panel says
+  so and loads the list again.
+
+## Feedback editor
+
+The web's feedback editor is the desktop's (document-feedback.md 9, 12, 14): a popover next to the
+passage with the quote, the kinds (Like, Dislike, Comment; Question only on a record that already is
+one, so old questions stay readable and editable, but no new ones are made), a star toggle (☆ / ★, not
+on a comment), "Your comment", Add Picture… (needs `document_feedback_pictures_v1`), "Created …,
+edited …" and Delete; Resolve or Reopen on a question or a comment; Change passage on a PDF.
+
+- Like and Dislike save the record at once, as before, then open the editor on it with the cursor in
+  the comment. Comment… opens it with Comment chosen and saves nothing until there is text or a
+  picture. Clicking a highlight (or an entry of a live page's Feedback list) opens it on that record.
+- There is no Save or Cancel: what the editor shows is written when it closes (Esc, a click outside,
+  ⌘/Ctrl+Enter, the window losing focus, the tab being hidden) and at once on a kind, the star or a
+  picture. Each write is an edit of the same record (revision + 1, `updated_at` after the stored one,
+  `origin_id`), never a delete and a new record. Changing the kind follows document-feedback.md 9: a like or a
+  dislike loses `kind` and `resolved_at`, a comment loses its star. An emptied question or comment is
+  not written; Delete removes it.
+- Add Picture… takes a file, a paste or a drop, scales it to 2048 px on the longer side at most
+  (PNG, GIF and BMP as PNG, others as JPEG), uploads it with `POST /v1/objects` and adds it to `pictures`
+  (at most 8). A thumbnail opens the picture; × takes it off the record.
+- Delete writes the tombstone at once and offers Undo for 5 s (revision + 1, not deleted).
+- Change passage (PDF only): the bar asks to "Select the new passage", then Save passage writes a new
+  record on the new selection with the old one's kind, star, comment, pictures and `resolved_at`, and
+  the old record's tombstone, as one batch, with Undo. Live pages leave it to the apps: their passage
+  is a quote and a page state, not a place in a file.
+- Drawings keep their own card (star and Delete).
 
 ## Logins
 

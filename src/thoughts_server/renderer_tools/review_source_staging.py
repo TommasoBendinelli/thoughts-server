@@ -13,6 +13,7 @@ import difflib
 import hashlib
 import json
 import re
+import unicodedata
 import uuid
 from array import array
 from bisect import bisect_right
@@ -98,6 +99,13 @@ XSPACE_BOX_COMMANDS = {'termSimulator', 'termSimulators', 'name'}
 GLYPH_OUTPUT_COMMANDS = XSPACE_BOX_COMMANDS | {'ref', 'eqref', 'pageref', 'ldots', 'dots', 'cite', 'citep', 'citet'}
 BOX_COMMANDS.update({'Cref': 1, 'cref': 1})
 GLYPH_OUTPUT_COMMANDS.update({'Cref', 'cref'})
+# A circled number or letter (\textcircled{\scriptsize 1}, as stage numbers write it) is a drawn circle
+# with a small glyph inside: placed as one box, like a figure, and never read as answer text (a card
+# whose passage numbered its steps that way was left unplaced, 14 Dec 2026).
+BOX_COMMANDS['textcircled'] = 1
+# \phantom{..}, \hphantom{..} and \vphantom{..} only take the room their argument would: nothing is printed.
+NON_RENDERING.update({'phantom', 'hphantom', 'vphantom'})
+NON_RENDERING_ARGUMENTS.update({'phantom': 1, 'hphantom': 1, 'vphantom': 1})
 # Text symbols print exactly one glyph, like \ldots; documentation writes
 # \texttt{\textbackslash documentclass} to show a command literally.
 TEXT_SYMBOLS = {
@@ -116,6 +124,8 @@ ID = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,511}$')
 DIFF_TOKEN = re.compile(r'\\[A-Za-z@]+|\\.|[^\W_]+|\S')
 
 COMMAND = re.compile(r'\\([a-zA-Z@]+|.)', re.S)
+# What ends a word of text besides whitespace.
+WORD_STOPS = '\\{}%$&^_~[]'
 
 
 def skip_space(text: str, at: int, end: int) -> int:
@@ -153,6 +163,126 @@ def group(text: str, at: int, end: int, opening: str = '{', closing: str = '}'):
                 return (start, start + 1, at, at + 1)
         at += 1
     return None
+
+
+# Letters typed as TeX commands: an accent over its base (Erd\H{o}s, caf\'e, \H o, {\H o},
+# na\"{\i}ve) or a letter command (\i, \ss, \o). Each prints one letter of the word it stands
+# in, never an opaque command (a card on "Erd\H{o}s" was left unplaced for \H, 11 Dec 2026).
+# The combining mark each accent puts on its base, and the letter each command prints.
+TEXT_ACCENTS = {
+    "'": '\u0301', '`': '\u0300', '^': '\u0302', '"': '\u0308', '~': '\u0303', '=': '\u0304', '.': '\u0307',
+    'H': '\u030b', 'c': '\u0327', 'k': '\u0328', 'v': '\u030c', 'u': '\u0306', 'r': '\u030a',
+    'd': '\u0323', 'b': '\u0331', 't': '\u0361',
+}
+TEXT_LETTERS = {
+    'i': '\u0131', 'j': '\u0237', 'o': '\u00f8', 'O': '\u00d8', 'l': '\u0142', 'L': '\u0141', 'ss': '\u00df',
+    'ae': '\u00e6', 'AE': '\u00c6', 'oe': '\u0153', 'OE': '\u0152', 'aa': '\u00e5', 'AA': '\u00c5',
+}
+# Under an accent \i and \j are the dotted letters: T1 prints \"{\i} as ï, and so does the PDF's text.
+UNDER_ACCENT = {'\u0131': 'i', '\u0237': 'j'}
+# A source that defines one of these names itself (\renewcommand{\d}{...}) keeps its own meaning.
+REDEFINITION = re.compile(r'\\(?:(?:re)?newcommand\*?|DeclareRobustCommand\*?|[gex]?def|let)\s*\{?\s*\\([A-Za-z]+|.)')
+
+
+def redefined_letters(text: str) -> frozenset[str]:
+    """The accent and letter commands that this source defines for itself."""
+    return frozenset(match[1] for match in REDEFINITION.finditer(text)
+                     if match[1] in TEXT_ACCENTS or match[1] in TEXT_LETTERS)
+
+
+def _argument_space(text: str, at: int, end: int) -> int:
+    """Skip what TeX skips before an accent's argument or after a control word: blanks and
+    at most one line end (a blank line is a paragraph)."""
+    while at < end and text[at] in ' \t':
+        at += 1
+    if at < end and text[at] in '\r\n':
+        at += 2 if text.startswith('\r\n', at) else 1
+        while at < end and text[at] in ' \t':
+            at += 1
+    return at
+
+
+def text_letter(text: str, at: int, end: int, redefined=frozenset()) -> tuple[int, str, bool] | None:
+    """The letter that TeX source at `at` prints when it is a text accent over its base or a
+    letter command, braced or not: (where the source ends, the letter as the PDF shows it,
+    composed, and whether the source ends with a control word, after which TeX skips spaces).
+    None for anything else, an accent over nothing (\\~{}) included."""
+    if at >= end:
+        return None
+    if text[at] == '{':
+        # {\H o}: a group holding only the accent (looked at before any group is read).
+        inner = skip_space(text, at + 1, end)
+        found = text_letter(text, inner, end, redefined) if inner < end and text[inner] == '\\' else None
+        close = skip_space(text, found[0], end) if found else end
+        if close >= end or text[close] != '}':
+            return None
+        return close + 1, found[1], False
+    match = COMMAND.match(text, at)
+    if text[at] != '\\' or not match or match[1] in redefined:
+        return None
+    name, cursor = match[1], match.end()
+    if name in TEXT_LETTERS:
+        return cursor, TEXT_LETTERS[name], True
+    mark = TEXT_ACCENTS.get(name)
+    if mark is None:
+        return None
+    cursor = _argument_space(text, cursor, end)
+    gobbles = False
+    if cursor < end and text[cursor] == '{':
+        g = group(text, cursor, end)
+        if not g:
+            return None
+        letters = text[g[1]:g[2]]
+        if not letters.isalpha():
+            inner = text_letter(text, g[1], g[2], redefined)
+            if not inner or inner[0] != g[2]:
+                return None
+            letters = inner[1]
+        cursor = g[3]
+    elif cursor < end and text[cursor] == '\\':
+        inner = text_letter(text, cursor, end, redefined)
+        if not inner:
+            return None
+        cursor, letters, gobbles = inner
+    elif cursor < end and text[cursor].isalpha():
+        letters = text[cursor]
+        cursor += 1
+    else:
+        return None
+    first = UNDER_ACCENT.get(letters[0], letters[0])
+    return cursor, unicodedata.normalize('NFC', first + mark + letters[1:]), gobbles
+
+
+def text_letter_end(text: str, at: int, end: int, redefined=frozenset()) -> tuple[int, str] | None:
+    """text_letter's letter, with where the word it is in goes on: after an empty group that
+    ends it (\\i{}), or after the spaces TeX skips behind a control word when a word follows
+    (Stra\\ss e is one word); None when no text accent or letter command starts at `at`."""
+    found = text_letter(text, at, end, redefined)
+    if found is None:
+        return None
+    stop, letter, gobbles = found
+    if text.startswith('{}', stop) and stop + 2 <= end:
+        return stop + 2, letter
+    if gobbles:
+        after = _argument_space(text, stop, end)
+        if stop < after < end and (text[after] not in WORD_STOPS and not text[after].isspace()
+                                   or text[after] in '\\{' and text_letter(text, after, end, redefined)):
+            return after, letter
+    return stop, letter
+
+
+def printed_characters(text: str, start: int, end: int, redefined=frozenset()):
+    """(start, end, printed) for each character of a text leaf [start, end): itself, or the
+    letter that a text accent or a letter command there prints (Erd\\H{o}s is E, r, d, ő, s)."""
+    at = start
+    while at < end:
+        found = text_letter_end(text, at, end, redefined) if text[at] in '\\{' else None
+        if found is None:
+            yield at, at + 1, text[at]
+            at += 1
+            continue
+        yield at, found[0], found[1]
+        at = found[0]
 
 
 @dataclass(frozen=True)
@@ -226,10 +356,27 @@ class SourceScanner:
         # cut a math block: its text opens \[ (or \(, $, $$) and the closing follows the proposal.
         self.proposal_bodies: list[tuple[int, int, int]] = []
         self._bounds_checked = False
+        self.redefined = redefined_letters(text)
         self.document_start = text.find(r'\begin{document}')
         self.document_end = text.find(r'\end{document}')
         if self.document_end < 0:
             self.document_end = len(text)
+
+    def word_end(self, at: int, end: int) -> int:
+        """Where the word going on at `at` ends: at whitespace or TeX syntax, but across the
+        text accents and letter commands in it (Erd\\H{o}s, Erd{\\H o}s and na\\"{\\i}ve are one word)."""
+        text = self.text
+        while at < end:
+            if text[at] in '\\{':
+                found = text_letter_end(text, at, end, self.redefined)
+                if found is None:
+                    break
+                at = found[0]
+            elif text[at].isspace() or text[at] in WORD_STOPS:
+                break
+            else:
+                at += 1
+        return at
 
     def scan(self, start=0, end=None, rendered=True):
         text = self.text
@@ -257,6 +404,13 @@ class SourceScanner:
                     self.scan(a, b, rendered)
                     at = closing + len(delimiter)
                     continue
+            if c in '\\{' and (accented := text_letter_end(text, at, end, self.redefined)) is not None:
+                # A word that starts with a text accent or a letter command (\'Ecole, {\H o}, \ss).
+                stop = self.word_end(accented[0], end)
+                if rendered and at > self.document_start and at < self.document_end:
+                    self.leaves.append((at, stop))
+                at = stop
+                continue
             if c in '{}':
                 if c == '{':
                     g = group(text, at, end)
@@ -528,9 +682,7 @@ class SourceScanner:
             if c.isspace() or c in '$&^_~[]':
                 at += 1
                 continue
-            stop = at + 1
-            while stop < end and not text[stop].isspace() and text[stop] not in r'\{}%$&^_~[]':
-                stop += 1
+            stop = self.word_end(at + 1, end)
             if rendered and at > self.document_start and at < self.document_end:
                 self.leaves.append((at, stop))
             at = stop

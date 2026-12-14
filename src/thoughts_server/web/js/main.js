@@ -4,11 +4,12 @@
 // routing (#/notes, #/library, #/review …, so the server needs no fallback route) and sign-in state.
 
 import * as agent from "./agent.js";
-import { KEYS, describeError, onUnauthorized, session } from "./api.js";
+import { KEYS, describeError, getJson, onUnauthorized, session } from "./api.js";
 import { changePasswordDialog, checkSession, logout, renderLogin } from "./auth.js";
 import { clear, closeMenu, h, openDialog, openMenu, stateView, store, toast } from "./dom.js";
 import { libraryData } from "./library-data.js";
 import * as library from "./library.js";
+import { openPendingAddress, takeAddressFromLink, unmountLiveView } from "./live-view.js";
 import * as notes from "./notes.js";
 import * as reports from "./reports.js";
 import { outbox } from "./outbox.js";
@@ -16,10 +17,13 @@ import * as review from "./review.js";
 import { forgetPdfs } from "./viewer.js";
 
 const root = document.getElementById("app");
+takeAddressFromLink();
 reports.installErrorLog();
 let mounted = null; // the current view's unmount
 let canReadReports = false;
 let hasServerAgent = false;
+// The server's admin page (admin.html, protocol/server-admin.md): offered to the server's own Library.
+let hasServerAdmin = false;
 let shell = null;
 let signedIn = false;
 const cleanups = [];
@@ -43,6 +47,7 @@ function parseRoute() {
 
 function render() {
   if (!signedIn) return;
+  unmountLiveView();
   closeMenu();
   const { parts, query } = parseRoute();
   // #/reports and #/agent are reached from the account menu, not a tab.
@@ -66,6 +71,7 @@ function render() {
     console.error(error);
     main.replaceChildren(stateView({ title: "Something went wrong", text: describeError(error), error: true }));
   }
+  openPendingAddress().catch((error) => console.warn(error));
 }
 
 window.addEventListener("hashchange", render);
@@ -127,6 +133,7 @@ function showAccountMenu(anchor) {
     h("div", { class: "seg" }, seg("auto", "Auto"), seg("light", "Light"), seg("dark", "Dark")),
     hasServerAgent ? item("Server agent…", () => { location.hash = "#/agent"; }) : null,
     item("Report a problem…", () => reports.reportProblemDialog()),
+    hasServerAdmin ? item("Server admin", () => { location.assign("admin.html"); }) : null,
     canReadReports ? item(newReports ? `Problem reports (${newReports} new)` : "Problem reports", () => { location.hash = "#/reports"; }) : null,
     session.web ? item("Change password", () => changePasswordDialog()) : null,
     item("Sign out", () => signOut()),
@@ -162,6 +169,10 @@ function enterApp() {
   }).catch(() => {});
   recountReports();
   agent.agentAvailable().then((available) => { hasServerAgent = available; }).catch(() => {});
+  // Asked with this device's token: only the server's own Library announces the admin page.
+  getJson("/v1/health").then((health) => {
+    hasServerAdmin = (health?.capabilities || []).includes("server_admin_v1");
+  }).catch(() => {});
   const reportTimer = setInterval(() => { if (!document.hidden) recountReports(); }, 5 * 60000);
   cleanups.push(() => clearInterval(reportTimer));
   if (!location.hash) location.replace("#/notes");
@@ -170,6 +181,7 @@ function enterApp() {
 
 function leaveApp() {
   signedIn = false;
+  unmountLiveView();
   mounted?.();
   mounted = null;
   for (const fn of cleanups.splice(0)) fn();
@@ -180,6 +192,7 @@ function leaveApp() {
   reports.forgetAccess();
   canReadReports = false;
   hasServerAgent = false;
+  hasServerAdmin = false;
   newReports = 0;
   closeMenu();
   shell = null;

@@ -838,24 +838,32 @@ def _visible_stream(path, raw):
     text = raw.decode()
     if path.endswith((".md", ".markdown")):
         spans = [(0, len(text))]
+
+        def printed(a, b):
+            return ((at, at + 1, text[at]) for at in range(a, b))
     else:
-        from .renderer_tools.review_source_staging import SourceScanner
+        from .renderer_tools.review_source_staging import SourceScanner, printed_characters
 
         scanner = SourceScanner(text)
         scanner.scan()
         spans = sorted(scanner.leaves)
+
+        def printed(a, b):
+            # Erd\H{o}s prints Erdős: its accent command is one letter, never the letters of \H.
+            return printed_characters(text, a, b, scanner.redefined)
     letters, offsets = [], []
     cursor, byte_cursor = 0, 0
     for a, b in spans:
         if a < cursor:
             continue
         byte_cursor += len(text[cursor:a].encode())
-        for character in text[a:b]:
-            width = len(character.encode())
-            if character.isalnum():
-                for folded in character.casefold():
-                    letters.append(folded)
-                    offsets.append((byte_cursor, byte_cursor + width))
+        for start, stop, characters in printed(a, b):
+            width = len(text[start:stop].encode())
+            for character in characters:
+                if character.isalnum():
+                    for folded in character.casefold():
+                        letters.append(folded)
+                        offsets.append((byte_cursor, byte_cursor + width))
             byte_cursor += width
         cursor = b
     return "".join(letters), offsets

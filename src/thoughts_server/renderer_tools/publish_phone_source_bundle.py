@@ -39,8 +39,10 @@ from thoughts_server.source_resources import source_resource_kind
 from . import page_extraction, synctex_canonical
 from .pdf_regions import PdfRegions
 from .stage_timing import timed_stage
-from .shipout_placements import attach_page_source, shipout_markers, compiler_segment_locations
-from .review_source_staging import instrument_source
+from .shipout_placements import (
+    FOLDED_LETTERS, UNMAPPED_GLYPH, attach_page_source, compiler_segment_locations, shipout_markers,
+)
+from .review_source_staging import instrument_source, text_letter_end
 
 SCHEMA_VERSION = 3
 INDEX_FILENAME = "index.json"
@@ -212,6 +214,11 @@ def tex_literal_text(value: str) -> str:
             end = value.find(delimiter, cursor + 2)
             cursor = len(value) if end < 0 else end + 2
             output.append(" ")
+            continue
+        if character in "\\{" and (letter := text_letter_end(value, cursor, len(value))) is not None:
+            # A text accent or a letter command prints one letter: Erd\H{o}s is "Erdős".
+            output.append(letter[1])
+            cursor = letter[0]
             continue
         if character != "\\":
             output.append(" " if character in "{}~" else character)
@@ -393,7 +400,8 @@ def tex_literal_segments(value: str) -> list[str]:
 def _normalized_text_tokens(value: str) -> list[str]:
     """Return comparable rendered tokens without weakening their source order."""
 
-    normalized = unicodedata.normalize("NFKD", value).casefold()
+    # As compiler placements compare text: unmapped glyphs and OT1's dotless letters (normalized_text).
+    normalized = unicodedata.normalize("NFKD", UNMAPPED_GLYPH.sub("", value)).casefold().translate(FOLDED_LETTERS)
     return re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
 
 

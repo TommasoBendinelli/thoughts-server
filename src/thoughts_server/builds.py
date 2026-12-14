@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+from bisect import bisect_right
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -31,6 +32,7 @@ from .build_summary import RendererSummary
 from .file_clone import clone_or_copy
 from .build_inputs import (
     latest_build_input_snapshot,
+    latest_build_input_snapshots,
     materialize_build_input_snapshots,
     materialize_build_inputs,
     merge_build_input_snapshots,
@@ -737,6 +739,11 @@ def _build_inputs_changed(
 
 
 def _unbuilt_source_projects(session: Session, store: ObjectStore | None) -> dict[str, str]:
+    return _request_memo(session, ("unbuilt_source_projects", store is not None),
+                         lambda: _query_unbuilt_source_projects(session, store))
+
+
+def _query_unbuilt_source_projects(session: Session, store: ObjectStore | None) -> dict[str, str]:
     if store is None:
         return {}
     from .project_configuration import canonical_projects, resolve
@@ -789,14 +796,14 @@ def _build_target_filenames(session: Session, store: ObjectStore | None) -> list
 def _linked_input_snapshot_state(
     session: Session, store: ObjectStore | None = None,
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
-    snapshot_sources = {
-        filename: (
-            snapshot.sha256
-            if (snapshot := _latest_build_inputs(session, filename)) is not None
-            else None
-        )
-        for filename in _build_target_filenames(session, store)
-    }
+    targets = _build_target_filenames(session, store)
+    # Keep the rows alive through the merge so its primary-key lookups are local.
+    latest = latest_build_input_snapshots(session, targets)
+    memo = session.info.get("render_status_memo")
+    if memo is not None:
+        for target in targets:
+            memo[("latest_build_inputs", target)] = latest.get(target)
+    snapshot_sources = {target: latest[target].sha256 if target in latest else None for target in targets}
     snapshots, canonical_entries = merge_build_input_snapshots(
         session,
         [sha256 for sha256 in snapshot_sources.values() if sha256 is not None],
@@ -1056,6 +1063,51 @@ def _last_successful_build_at(
     return _utc_datetime(publication.published_at)
 
 
+def _job_applies(job: BuildJob, target: str) -> bool:
+    if not _job_mentions_document(job, target):
+        return False
+    failures = _attributed_failure_documents(job) if job.status in {"failed", "cancelled"} else set()
+    return not failures or target in failures
+
+
+def _prefetch_render_jobs(session: Session, publications: list[Publication]) -> None:
+    """One indexed lookup per target in SQL, without loading every historical job's JSON."""
+    latest_id = (select(BuildJob.id)
+                 .where(BuildJob.target == Publication.filename, BuildJob.repair_mode != "review_cards")
+                 .order_by(BuildJob.created_at.desc()).limit(1).correlate(Publication).scalar_subquery())
+    pairs = session.execute(select(Publication.filename, latest_id)
+                            .where(Publication.filename.in_([p.filename for p in publications]))).all()
+    ids = {p.build_id for p in publications if p.build_id} | {job_id for _, job_id in pairs if job_id}
+    jobs = {j.id: j for j in session.scalars(select(BuildJob).where(BuildJob.id.in_(ids)))}
+    memo = session.info["render_status_memo"]
+    # Keep the publishing jobs resident for fallback and last_successful_build_at.
+    memo[("publication_jobs",)] = jobs
+    for filename, job_id in pairs:
+        job = jobs.get(job_id)
+        # A failure attributed only to a sibling can expose an older attempt.
+        # In that case keep the full bounded history search for this target.
+        if job_id is None or (job is not None and _job_applies(job, filename)):
+            memo[("target_jobs", filename)] = [job] if job is not None else []
+
+
+def _changed_source_paths(session: Session, frontier: int, failed_attempt: bool) -> list[str]:
+    filters = (
+        Operation.entity_type == "source",
+        true() if failed_attempt else Operation.render_impact == "pdf",
+        Operation.outcome.in_(("applied", "merged")),
+    )
+    if "render_status_memo" not in session.info:
+        return sorted(set(session.scalars(select(Operation.entity_id).where(
+            *filters, Operation.server_sequence > frontier))))
+    # Each path changed after exactly those builds older than its last accepted edit.
+    # Successful and failed attempts have different rules for anchor-only changes.
+    latest = _request_memo(session, ("latest_source_changes", failed_attempt), lambda: session.execute(
+        select(Operation.entity_id, func.max(Operation.server_sequence)).where(*filters)
+        .group_by(Operation.entity_id).order_by(Operation.entity_id)
+    ).all())
+    return [path for path, sequence in latest if sequence > frontier]
+
+
 def render_status(
     session: Session,
     target: str,
@@ -1131,25 +1183,13 @@ def render_status(
         ))
 
     if "render_status_memo" in session.info:
-        # The newest 100 of (target ∪ all) are the newest 100 of both newest-100 lists.
-        jobs = sorted(recent_jobs((target,)) + _request_memo(session, ("recent_all_jobs",),
-                                                             lambda: recent_jobs(("all",))),
-                      key=lambda job: job.created_at, reverse=True)[:100]
+        # Once an eligible targeted job is reached, no older job can win.
+        targeted = _request_memo(session, ("target_jobs", target), lambda: recent_jobs((target,)))
+        shared = _request_memo(session, ("recent_all_jobs",), lambda: recent_jobs(("all",)))
+        jobs = sorted(targeted + shared, key=lambda job: _utc_datetime(job.created_at), reverse=True)[:100]
     else:
         jobs = recent_jobs((target, "all"))
-    job = next(
-        (
-            candidate
-            for candidate in jobs
-            if _job_mentions_document(candidate, target)
-            and (
-                candidate.status not in {"failed", "cancelled"}
-                or not _attributed_failure_documents(candidate)
-                or target in _attributed_failure_documents(candidate)
-            )
-        ),
-        None,
-    )
+    job = next((candidate for candidate in jobs if _job_applies(candidate, target)), None)
     if job is None and publication.build_id:
         # The newest builds of a busy Library can all be of other documents. The build
         # that published this PDF is then still its latest one; without it the PDF, and
@@ -1183,16 +1223,10 @@ def render_status(
     # A proposal acceptance can remove the very wrapper that broke validation.
     failed_attempt = job.status in {"failed", "cancelled"} or target in _attributed_failure_documents(job)
     # Most documents share their last build; list its changed files once per status request.
-    changed_paths = _request_memo(session, ("changed_source_paths", job.source_frontier, failed_attempt), lambda: sorted(set(
-        session.scalars(
-            select(Operation.entity_id).where(
-                Operation.server_sequence > job.source_frontier,
-                Operation.entity_type == "source",
-                true() if failed_attempt else Operation.render_impact == "pdf",
-                Operation.outcome.in_(("applied", "merged")),
-            )
-        )
-    )))
+    changed_paths = [] if job.source_frontier >= source_frontier else _request_memo(
+        session, ("changed_source_paths", job.source_frontier, failed_attempt),
+        lambda: _changed_source_paths(session, job.source_frontier, failed_attempt),
+    )
     # A Project that failed as a whole (project_build_failed: a sibling's missing input, its
     # layout) failed every one of its documents, whatever their own inputs: any later change of
     # that Project, or of a Project configuration, may fix it, so the next Sync builds it again.
@@ -1252,7 +1286,7 @@ def render_status(
                                   else _current_linked_effective_input_identity(session, target, store))
     elif isinstance((job.progress or {}).get("effective_input_identity"), str):
         built_input_identity = (job.progress or {})["effective_input_identity"]
-        current_input_identity = _current_effective_input_identity(session, target)
+        current_input_identity = _effective_input_identity(target, latest_inputs.entries_json) if latest_inputs else None
     elif publication.build_id == job.id:
         built_input_identity = publication.input_snapshot_sha256
         current_input_identity = latest_inputs.sha256 if latest_inputs is not None else None
@@ -1799,6 +1833,19 @@ def notify_build_state(session: Session, job_id: str) -> None:
     )
 
 
+def _prefetch_page_lists(session: Session, publications: list[Publication]) -> None:
+    """Most folders have no HTML page list. Cache those absences for this check only."""
+    from .html_attachments import MANIFEST
+    folders = {p.project for p in publications if p.project}
+    paths = {folder + "/" + MANIFEST for folder in folders}
+    rows = {row.path: row for row in session.scalars(select(SourceFile).where(SourceFile.path.in_(paths)))}
+    memo = session.info["render_status_memo"]
+    memo[("page_list_files",)] = rows
+    for folder in folders:
+        if folder + "/" + MANIFEST not in rows:
+            memo[("listed_html_pages", folder)] = {}
+
+
 def _aggregate_linked_render_status(
     session: Session,
     toolchain_key: str,
@@ -1806,6 +1853,14 @@ def _aggregate_linked_render_status(
     store: ObjectStore | None = None,
 ) -> dict | None:
     """Combine the latest relevant targeted/all build for every linked PDF."""
+    session.info["render_status_memo"] = {}
+    try:
+        return _read_linked_render_status(session, toolchain_key, timings, store)
+    finally:
+        session.info.pop("render_status_memo", None)
+
+
+def _read_linked_render_status(session, toolchain_key, timings, store):
     started = time.perf_counter()
     active_owners = _active_source_owners(session, store)
     managed_projects = active_owners is not None
@@ -1830,13 +1885,12 @@ def _aggregate_linked_render_status(
         "error": "attention",
     }
     status_started = time.perf_counter()
-    session.info["render_status_memo"] = {}
-    try:
-        _, linked_input_identities = _linked_input_snapshot_state(session, store)
-        return _aggregate_documents(session, toolchain_key, timings, store, publications, unbuilt,
-                                    state_names, linked_input_identities, started, status_started)
-    finally:
-        session.info.pop("render_status_memo", None)
+    _, linked_input_identities = _linked_input_snapshot_state(session, store)
+    _prefetch_render_jobs(session, publications)
+    if store is not None:
+        _prefetch_page_lists(session, publications)
+    return _aggregate_documents(session, toolchain_key, timings, store, publications, unbuilt,
+                                state_names, linked_input_identities, started, status_started)
 
 
 def _aggregate_documents(session, toolchain_key, timings, store, publications, unbuilt,
@@ -2001,27 +2055,62 @@ def _manifest_paths_of(path: str) -> list[str]:
 _UNREADABLE_MANIFEST = "unreadable"
 
 
+def _manifest_digest(payload: dict | None) -> str | None:
+    if payload is None or payload.get("deleted"):
+        return None
+    digest = payload.get("result_object_sha256")
+    return digest if isinstance(digest, str) else _UNREADABLE_MANIFEST
+
+
+def _manifest_history(session: Session) -> dict[str, list[tuple[int, str | None]]]:
+    """Read once for all build frontiers, keeping only sequence numbers and digests."""
+    from .project_configuration import manifest_path_filter
+    history: dict[str, list[tuple[int, str | None]]] = {}
+    rows = session.execute(
+        select(Operation.entity_id, Operation.server_sequence, Operation.payload)
+        .where(Operation.entity_type == "source", Operation.outcome.in_(("applied", "merged")),
+               manifest_path_filter(Operation.entity_id))
+        .order_by(Operation.server_sequence).execution_options(yield_per=500)
+    )
+    for path, sequence, payload in rows:
+        history.setdefault(path, []).append((sequence, _manifest_digest(payload)))
+    return history
+
+
 def _manifest_object_at(session: Session, path: str, frontier: int) -> str | None:
     """The object of ``path``'s Project manifest as a build at ``frontier`` read it (None: none)."""
     for candidate in _manifest_paths_of(path):
-        payload = session.scalar(
-            select(Operation.payload)
-            .where(
-                Operation.entity_type == "source",
-                Operation.entity_id == candidate,
-                Operation.server_sequence <= frontier,
-                Operation.outcome.in_(("applied", "merged")),
+        if "render_status_memo" in session.info:
+            history = _request_memo(session, ("manifest_history",), lambda: _manifest_history(session))
+            versions = history.get(candidate, ())
+            stop = bisect_right(versions, frontier, key=lambda version: version[0])
+            digest = versions[stop - 1][1] if stop else None
+        else:
+            payload = session.scalar(
+                select(Operation.payload)
+                .where(
+                    Operation.entity_type == "source",
+                    Operation.entity_id == candidate,
+                    Operation.server_sequence <= frontier,
+                    Operation.outcome.in_(("applied", "merged")),
+                )
+                .order_by(Operation.server_sequence.desc())
+                .limit(1)
             )
-            .order_by(Operation.server_sequence.desc())
-            .limit(1)
-        )
-        if payload is not None and not payload.get("deleted"):
-            digest = payload.get("result_object_sha256")
-            return digest if isinstance(digest, str) else _UNREADABLE_MANIFEST
+            digest = _manifest_digest(payload)
+        if digest is not None:
+            return digest
     return None
 
 
 def _manifest_object_now(session: Session, path: str) -> str | None:
+    if "render_status_memo" in session.info:
+        from .project_configuration import manifest_path_filter
+        current = _request_memo(session, ("current_manifests",), lambda: dict(session.execute(
+            select(SourceFile.path, SourceFile.object_sha256).where(
+                SourceFile.deleted.is_(False), manifest_path_filter(SourceFile.path))
+        ).all()))
+        return next((current[p] for p in _manifest_paths_of(path) if p in current), None)
     for candidate in _manifest_paths_of(path):
         record = session.get(SourceFile, candidate)
         if record is not None and not record.deleted:
@@ -2139,7 +2228,9 @@ def _manifest_change_affects(
         return True
     if not change.targets:
         return False
-    return links_to(_publication_source_files(session, store, publication), change.tokens())
+    sources = _request_memo(session, ("publication_sources", publication.filename),
+                            lambda: _publication_source_files(session, store, publication))
+    return links_to(sources, change.tokens())
 
 
 def _renderer_dependency_paths(artifact_root: Path, filename: str) -> list[str] | None:
@@ -3731,16 +3822,18 @@ class BuildWorker:
                 temporary.unlink(missing_ok=True)
 
         with self.session_factory() as session:
+            linked = None
             if not filenames:
-                filenames = {
-                    publication.filename
+                linked = {
+                    publication.filename: publication
                     for publication in session.scalars(select(Publication))
                     if (publication.metadata_json or {}).get("kind") != "unlinked"
                 }
+                filenames = set(linked)
             for filename in sorted(filenames):
                 if Path(filename).name != filename or not filename.endswith(".pdf"):
                     continue
-                publication = session.get(Publication, filename)
+                publication = linked[filename] if linked is not None else session.get(Publication, filename)
                 destination = current_pdfs / filename
                 pointer = pointer_root / f"{filename}.json"
                 if publication is None:

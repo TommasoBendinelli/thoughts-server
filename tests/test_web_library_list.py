@@ -119,6 +119,22 @@ def test_rows_keep_counts_dates_and_what_opens_them():
     assert apps["cards"] == 1  # drafts are not counted
 
 
+def test_rows_count_pending_agent_proposals():
+    data = {**library(), "proposalCounts": {"rl.pdf": 3, "p2.pdf": 1, "loose.pdf": 2}}
+    with_counts = ("tree.libraryTree({...data, publications: new Map(Object.entries(data.publications)),"
+                   " proposalCounts: new Map(Object.entries(data.proposalCounts))})")
+    found = run_node(f"{with_counts}.map((p) => [p.name, p.proposals,"
+                     " p.groups.flatMap((g) => g.items).filter((i) => i.proposals).map((i) => [i.title, i.proposals])])",
+                     data)
+    assert found == [
+        ["Applications 9", 0, []], ["applications 10", 0, []], ["Apps", 0, []],
+        ["notes", 4, [["Page 2", 1], ["RL Notes", 3]]],
+        ["Other PDFs", 2, [["A loose PDF", 2]]],
+    ]
+    # A server without proposals (no counts): every row says none.
+    assert run_node(f"{TREE}.map((p) => p.proposals)", library()) == [0, 0, 0, 0, 0]
+
+
 @pytest.mark.parametrize(("name", "filename", "shown"), [
     ("EMO__Pretraining_Mixture_of_Experts_for_Emergent_Modularity_9d2e3ade57bf", "x.pdf",
      "EMO: Pretraining Mixture of Experts for Emergent Modularity"),

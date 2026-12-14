@@ -39,9 +39,11 @@ class Outbox {
 
   /** Stores the operation (without a device sequence), then tries to send it. */
   enqueue(operation) {
-    const list = this.pending();
-    list.push(operation);
-    this.save(list);
+    return this.enqueueMany([operation]);
+  }
+
+  enqueueMany(operations) {
+    this.save(this.pending().concat(operations));
     this.emit();
     return this.flush();
   }

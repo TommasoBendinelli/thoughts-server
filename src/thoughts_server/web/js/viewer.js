@@ -8,6 +8,7 @@
 
 import { getBytes } from "./api.js";
 import { h } from "./dom.js";
+import { inkSvg } from "./ink.js";
 
 let pdfjsPromise = null;
 function loadPdfjs() {
@@ -386,7 +387,8 @@ export class PdfViewer {
 
   /**
    * overlays: [{page (1-based), rect: [left, top, right, bottom] in 0..1, kind: "mask" | "area" |
-   * "like" | "dislike" | "question", label?, title?, whole?, onClick?, className?}]
+   * "like" | "dislike" | "question", label?, title?, whole?, onClick?, className?}], or a drawing:
+   * {page, strokes: [{points: [[x, y] in 0..1], color?}], title?, onClick?} over the whole page.
    */
   setOverlays(overlays) {
     this.overlays = overlays || [];
@@ -398,6 +400,19 @@ export class PdfViewer {
     for (const overlay of this.overlays) {
       const page = this.pages[overlay.page - 1];
       if (!page) continue;
+      if (overlay.strokes) {
+        const ink = inkSvg(overlay.strokes, { className: "ov ink", hit: !!overlay.onClick });
+        if (overlay.onClick) {
+          ink.addEventListener("click", (event) => {
+            if (!event.target.classList?.contains("ink-hit")) return;
+            event.stopPropagation();
+            overlay.onClick(overlay, event.target);
+          });
+        }
+        if (overlay.title) ink.prepend(Object.assign(document.createElementNS("http://www.w3.org/2000/svg", "title"), { textContent: overlay.title }));
+        page.el.querySelector(".overlay-layer").append(ink);
+        continue;
+      }
       const [left, top, right, bottom] = overlay.rect;
       const el = h(overlay.onClick ? "button" : "div", {
         class: `ov ${overlay.kind}${overlay.whole ? " whole" : ""}${overlay.onClick ? " clickable" : ""}${overlay.className ? " " + overlay.className : ""}`,

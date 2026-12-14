@@ -3,13 +3,16 @@
 // A source folder's HTML pages, opened from a PDF's thoughts-html: links (protocol/html-pages.md).
 // The folder is a docs-* folder or a Project's default folder (.thoughts/projects/<id>/default).
 //
-// A live page (protocol/html-live-pages.md) is a stub naming an address. This app's policy forbids
-// framing another origin, so it opens the address in a new browser tab, after asking once per
-// origin in this browser ("This page loads <origin> from the network. Open it?"). An embedded page,
-// a snapshot of a live page too, is shown sealed off: in a sandboxed frame without its scripts.
+// A live page (protocol/html-live-pages.md) is a stub naming an address. Where the server shows live
+// pages of this Library (live_page_views_v1, html-live-pages.md 6) it opens there, sealed off, with
+// feedback on selections (live-view.js); otherwise, since this app's policy forbids framing another
+// origin, the address opens in a new browser tab. Either way after asking once per origin in this
+// browser ("This page loads <origin> from the network. Open it?"). An embedded page, a snapshot of a
+// live page too, is shown sealed off: in a sandboxed frame without its scripts.
 
 import { describeError, getBytes, getJson } from "./api.js";
 import { formatBytes, h, openDialog, store, toast } from "./dom.js";
+import { liveAddress, liveViewsAvailable, openLiveView } from "./live-view.js";
 
 const ORIGINS_KEY = "thoughts.web.live_page_origins";
 const LISTING_FRESH_MS = 60000;
@@ -62,13 +65,6 @@ export function prefetchPages(folder) {
   if (isFolder(folder)) folderPages(folder).catch(() => {});
 }
 
-function liveAddress(value) {
-  try {
-    const url = new URL(value);
-    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password ? url : null;
-  } catch { return null; }
-}
-
 function allowedOrigins() {
   const value = store.getJson(ORIGINS_KEY, []);
   return new Set(Array.isArray(value) ? value : []);
@@ -90,14 +86,30 @@ function openTab(address) {
 }
 
 /**
- * A live page: open its address in a new tab. The first time for an origin, ask; the Open button is
- * itself a link to the address, so the browser opens the tab from the click.
+ * A live page: through the server where it shows this Library's live pages, else its address in a new
+ * tab. The first time for an origin, ask; for a tab the Open button is itself a link to the address,
+ * so the browser opens the tab from the click.
  */
-function openLive(address, { title = "", immediate = false } = {}) {
+async function openLive(address, { title = "", immediate = false, page = null, publication = null } = {}) {
   const url = liveAddress(address);
   if (!url) {
     toast("This live page's address cannot be opened: " + address, "error");
     return;
+  }
+  if (await liveViewsAvailable()) {
+    if (!allowedOrigins().has(url.origin)) {
+      const open = await openDialog((close) => h("div", { class: "dialog-body" },
+        h("h2", { text: title || "Live page" }),
+        h("p", { text: `This page loads ${url.origin} from the network. Open it?` }),
+        h("p", { class: "small muted", text: "The Thoughts server fetches it for you and shows it sealed off from Thoughts." }),
+        h("div", { class: "dialog-actions" },
+          h("button", { class: "btn ghost", type: "button", on: { click: () => close(false) } }, "Cancel"),
+          h("button", { class: "btn primary", type: "button", on: { click: () => close(true) } }, "Open"))));
+      if (!open) return;
+      allowOrigin(url.origin);
+    }
+    if (await openLiveView(url.href, { publication, path: page?.path || null })) return;
+    immediate = false; // the click is spent: the dialog's link opens the tab
   }
   const known = allowedOrigins().has(url.origin);
   // A tab may open without a further click only while the browser still counts the user's click.
@@ -167,7 +179,7 @@ export async function openPageLink(href, { publication = null } = {}) {
   const known = listings.get(folder);
   const ready = known && known.pages && Date.now() - known.at < LISTING_FRESH_MS ? known.pages.get(path) : null;
   if (ready?.live_url) {
-    openLive(ready.live_url, { immediate: true });
+    openLive(ready.live_url, { immediate: true, page: ready, publication });
     return;
   }
   let page = ready;
@@ -186,7 +198,7 @@ export async function openPageLink(href, { publication = null } = {}) {
     return;
   }
   if (page.live_url) {
-    openLive(page.live_url);
+    openLive(page.live_url, { page, publication });
     return;
   }
   if (page.size_bytes > MAX_SHOWN_BYTES) {
@@ -203,7 +215,7 @@ export async function openPageLink(href, { publication = null } = {}) {
   const parsed = new DOMParser().parseFromString(html, "text/html");
   const address = stubAddress(parsed);
   if (address !== null) {
-    openLive(address, { title: parsed.title });
+    openLive(address, { title: parsed.title, page, publication });
     return;
   }
   showEmbedded(page, html, parsed);

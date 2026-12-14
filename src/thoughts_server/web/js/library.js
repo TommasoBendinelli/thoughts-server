@@ -14,7 +14,10 @@ import { filterTree, highlight, libraryDate, libraryTree } from "./library-tree.
 import { cardRegions } from "./review-fold.js";
 import { PdfViewer, pdfBytes } from "./viewer.js";
 import { attachFeedback } from "./feedback.js";
+import { attachPdfDrawing } from "./pdf-draw.js";
+import { desktopLinkButton } from "./desktop-link.js";
 import { openPageLink, prefetchPages } from "./html-pages.js";
+import { attachProposals } from "./proposals.js";
 
 export function mount(container, route) {
   if (route.view === "doc") return mountDocument(container, route);
@@ -107,7 +110,14 @@ function mountList(container) {
         item.cards ? plural(item.cards, "card", "cards") : ""),
       h("span", { class: "lib-col lib-pages" }, item.pages ? `${item.pages} p.` : ""),
       h("span", { class: "lib-col lib-date", title: item.updated ? formatFull(item.updated) : null }, libraryDate(item.updated)));
+    const docHref = item.filename ? `#/library/doc?file=${encodeURIComponent(item.filename)}` : null;
     const flags = [
+      // Pending agent proposals: the flag opens the document with its proposals beside it.
+      item.proposals && !item.closed ? h("span", {
+        class: "lib-flag proposals", role: "link", tabindex: "-1",
+        title: `${plural(item.proposals, "pending agent proposal", "pending agent proposals")}: open them`,
+        on: { click: (event) => { event.preventDefault(); event.stopPropagation(); lastRow = item.key; location.hash = docHref + "&proposals=1"; } },
+      }, plural(item.proposals, "proposal", "proposals")) : null,
       item.live ? h("span", { class: "lib-flag" }, "Live") : null,
       item.archived ? h("span", { class: "lib-flag" }, "Archived") : null,
       item.missing ? h("span", { class: "lib-flag warn" }, "No PDF yet") : null,
@@ -129,7 +139,7 @@ function mountList(container) {
       return h("button", { ...attrs, type: "button", on: { click: () => { lastRow = item.key; openPageLink("thoughts-html:" + item.path); } } },
         icon(iconName, "lib-kind"), label, flags, meta);
     }
-    return h("a", { ...attrs, href: `#/library/doc?file=${encodeURIComponent(item.filename)}`, on: { click: () => { lastRow = item.key; } } },
+    return h("a", { ...attrs, href: docHref, on: { click: () => { lastRow = item.key; } } },
       icon(iconName, "lib-kind"), label, flags, meta);
   };
 
@@ -144,6 +154,8 @@ function mountList(container) {
       h("span", { class: "lib-name" }, marked(project.name, project.nameMatch ? query : "")),
       h("span", { class: "lib-count", title: plural(project.documents, "document", "documents") }, String(project.documents)),
       project.projectCards ? h("span", { class: "lib-flag warn", title: "This Project's cards are project cards" }, "Project cards") : null,
+      project.proposals ? h("span", { class: "lib-flag proposals", title: plural(project.proposals, "pending agent proposal", "pending agent proposals") },
+        plural(project.proposals, "proposal", "proposals")) : null,
       h("span", { class: "lib-meta" },
         h("span", { class: "lib-col lib-cards", title: project.cards ? plural(project.cards, "review card", "review cards") : null },
           project.cards ? plural(project.cards, "card", "cards") : ""),
@@ -289,6 +301,7 @@ function mountDocument(container, route) {
   const showPage = (page) => {
     if (document.activeElement !== pageInput) pageInput.value = String(page);
     pageCount.textContent = ` / ${viewer?.numPages || ""}`;
+    desktop.update();
   };
   pageInput.addEventListener("change", () => {
     const page = Math.round(Number(pageInput.value));
@@ -299,18 +312,31 @@ function mountDocument(container, route) {
   const cardsToggle = h("button", { class: "btn small", type: "button", "aria-pressed": "true", hidden: true }, "Cards");
   const zoomOut = h("button", { class: "btn small icon zoom", type: "button", title: "Zoom out", "aria-label": "Zoom out" }, "−");
   const zoomIn = h("button", { class: "btn small icon zoom", type: "button", title: "Zoom in", "aria-label": "Zoom in" }, "+");
+  const drawButton = h("button", { class: "btn small", type: "button", title: "Draw on the pages", hidden: true }, "Draw");
+  const proposalsButton = h("button", {
+    class: "btn small proposals-btn", type: "button", hidden: true, "aria-pressed": "false",
+    title: "Pending agent proposals of this document: see and decide them",
+  }, "Proposals");
+  // The document at the page on screen in the Mac or Windows app, once its id and PDF are known.
+  const desktop = desktopLinkButton({
+    state: () => ({ documentId: current.documentId, pdfSha256: current.sha, page: viewer?.currentPage || startPage }),
+  });
   const bar = h("div", { class: "viewer-bar" },
     h("a", { class: "btn small ghost", href: "#/library", title: "Back to the Library", "aria-label": "Back to the Library" }, "←"),
-    title, pageNo, cardsToggle, zoomOut, zoomIn);
+    title, pageNo, proposalsButton, drawButton, cardsToggle, zoomOut, zoomIn, desktop.element);
   const host = h("div", { class: "pdf-scroll" });
   const status = h("div");
   host.append(status);
-  clear(container).append(h("div", { class: "viewer-shell" }, bar, host));
+  const shell = h("div", { class: "viewer-shell" }, bar, host);
+  clear(container).append(shell);
 
   let viewer = null;
   let alive = true;
   let showCards = true;
   let detachFeedback = null;
+  let ink = null;
+  let proposals = null;
+  let canDraw = false;
   const stickyOffset = () => {
     const top = document.querySelector(".topbar")?.getBoundingClientRect().height || 0;
     return top + bar.getBoundingClientRect().height;
@@ -334,6 +360,7 @@ function mountDocument(container, route) {
       }
     }
     overlays.push(...feedbackOverlays(sha));
+    overlays.push(...(proposals?.overlays(sha) || []));
     viewer.setOverlays(overlays);
     cardsToggle.hidden = cards.length === 0;
     cardsToggle.textContent = `Cards (${cards.length})`;
@@ -346,7 +373,7 @@ function mountDocument(container, route) {
   zoomIn.addEventListener("click", () => viewer?.setZoom(viewer.zoom * 1.2));
   zoomOut.addEventListener("click", () => viewer?.setZoom(viewer.zoom / 1.2));
 
-  const current = { sha: "" };
+  const current = { sha: "", documentId: null };
   (async () => {
     status.replaceChildren(stateView({ text: "Loading the document…", loading: true }));
     try {
@@ -365,6 +392,8 @@ function mountDocument(container, route) {
       return;
     }
     current.sha = sha;
+    current.documentId = pub?.document_id || libraryData.documentEntry(filename)?.document?.document_id || null;
+    desktop.update();
     const progress = h("p", { class: "small muted" }, "Downloading…");
     status.replaceChildren(stateView({ text: "Downloading the PDF…", loading: true }), progress);
     const bytes = await pdfBytes(sha, (fraction, received) => {
@@ -376,7 +405,7 @@ function mountDocument(container, route) {
     viewer = new PdfViewer(host, {
       stickyOffset,
       onPageChange: (page) => showPage(page),
-      onSelection: (selection) => detachFeedback?.onSelection(selection),
+      onSelection: (selection) => { if (!ink?.active) detachFeedback?.onSelection(selection); },
       // thoughts-html: links: a folder's HTML pages (a live page opens its address in a new tab).
       onLink: (href) => openPageLink(href, { publication: pub }),
     });
@@ -384,13 +413,38 @@ function mountDocument(container, route) {
     if (!alive) { viewer.destroy(); return; }
     pageInput.max = String(viewer.numPages);
     showPage(Math.min(startPage, viewer.numPages));
-    const documentId = pub?.document_id || libraryData.documentEntry(filename)?.document?.document_id || null;
+    const documentId = current.documentId;
     detachFeedback = attachFeedback({
       viewer, filename, documentId, pdfSha256: sha,
       sourceBuilt: libraryData.sourceBuilt(filename),
       redraw: () => drawOverlays(sha),
     });
     drawOverlays(sha);
+    // Drawing (document-feedback.md 10) with the tools of a web page's drawing.
+    ink = attachPdfDrawing({
+      viewer, header: bar, start: drawButton,
+      canSave: () => canDraw,
+      onStart: () => { closePopover(); detachFeedback?.stop(); },
+      onSave: (drawings, comment) => detachFeedback.saveDrawings(drawings, comment),
+    });
+    detachFeedback.canDraw().then((ok) => { canDraw = ok; drawButton.hidden = !ok || !alive; });
+    // Pending agent proposals beside the PDF (web-proposals.md), decided on the server.
+    proposals = attachProposals({
+      filename, shell, button: proposalsButton, pdfSha256: sha,
+      getViewer: () => viewer,
+      redraw: () => drawOverlays(sha),
+      open: route.query.get("proposals") === "1",
+      onCount: (count) => libraryData.setProposalCount(filename, count),
+      rebuilt: {
+        // The Library's current PDF of this document (another sha once a decision is rebuilt).
+        check: async () => (await libraryData.refreshPublications()).get(filename)?.sha256?.toLowerCase() || null,
+        // The rebuilt PDF, at the page on screen, with the proposals still open.
+        show: (newSha) => {
+          const page = viewer?.currentPage || 1;
+          location.hash = `#/library/doc?file=${encodeURIComponent(filename)}&page=${page}&proposals=1&v=${newSha.slice(0, 12)}`;
+        },
+      },
+    });
     let page = startPage;
     let fraction = 0;
     if (focusCard) {
@@ -409,6 +463,9 @@ function mountDocument(container, route) {
   return () => {
     alive = false;
     unsubscribe();
+    proposals?.dispose();
+    ink?.dispose();
+    desktop.dispose();
     detachFeedback?.destroy();
     viewer?.destroy();
     closePopover();

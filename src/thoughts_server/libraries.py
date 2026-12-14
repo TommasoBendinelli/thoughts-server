@@ -139,6 +139,8 @@ def derive_settings(base: Settings, entry: LibraryEntry) -> Settings:
         app_updates_root=_relocated(base.app_updates_root, moves, state / "app-updates"),
         # Bootstrap tokens configure the default Library's devices only.
         bootstrap_tokens={},
+        # The admin page is the default Library's (server_admin.py): it reaches every Library from there.
+        admin_token_sha256=None,
         # Another person's documents compile in a sandbox.
         sandbox_builds=True,
     )

@@ -92,7 +92,7 @@ reported to the person ("enter your key again"). The key is never logged; reques
 Tools, all on the person's own Library, through the Library's own HTTP API called in-process as the agent
 device (section 7): `search_library`, `list_documents`, `read_document` (text by line; an imported PDF's
 pages), `read_source` (exact text with line numbers and `source_sha256`), `document_feedback`,
-`knowledge_profile` (the connector's classification, vendored), `mental_model`, `note_rules`,
+`knowledge_profile` (the connector's classification, vendored), `mental_model`, `note_rules` (the fixed part of the Mental Model),
 `list_notes`, `get_note` (a note or page with its replies, and the newest reply's drawing and photo as
 images), `send_note`, `create_proposals` (pending agent proposals, written by thoughts-cli as the
 connector does; never applied), `create_review_card` (thoughts-cli, only when asked). Nothing else: the

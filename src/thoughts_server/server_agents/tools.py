@@ -165,14 +165,16 @@ TOOLS: list[dict] = sorted(
         },
         {
             "name": "mental_model",
-            "description": "The person's Mental Model (the Library note mental-model.md): what they know, "
-            "their gaps and how to explain to them. Read it before explaining something new.",
+            "description": "The person's Mental Model (the Library note mental-model.md): first its fixed part, "
+            "which they write (their answering rules and their own words), then what Thoughts learned from their "
+            "review cards: what they know, their gaps and how to explain to them. Read it before explaining "
+            "something new.",
             "input_schema": _object({}, []),
         },
         {
             "name": "note_rules",
-            "description": "The person's rules for answering their replies and pages (the Library note "
-            "agent-note-rules.md). Follow them whenever you answer.",
+            "description": "The person's rules for answering their replies and pages: the fixed part of their "
+            "Mental Model (the Library note mental-model.md), which they write. Follow them whenever you answer.",
             "input_schema": _object({}, []),
         },
         {
@@ -488,7 +490,8 @@ def knowledge_profile(arguments: dict, context: ToolContext) -> ToolResult:
 def note_rules(_arguments: dict, context: ToolContext) -> ToolResult:
     response = context.bridge.request("GET", "/v1/agent-notes/rules")
     if response.status >= 400:
-        return text_result("The person has no answering rules yet (no Library note agent-note-rules.md).")
+        return text_result("The person has no answering rules yet (the Library note mental-model.md has no fixed "
+                           "part, and there is no Library note agent-note-rules.md).")
     return text_result(response.json().get("text") or "")
 
 

@@ -498,6 +498,11 @@ class AgentProposalWorker:
     def _normal_candidates(
         self, job: AgentProposalResolution
     ) -> tuple[dict[str, bytes], list[str], dict[str, str]]:
+        from .web_proposals import load_decision_request
+
+        request = load_decision_request(self.store, job.bundle_id)
+        if request is not None:
+            return self._requested_candidates(job, request)
         with self.session_factory() as session:
             manifest = _load_bundle(self.settings, job.bundle_id, allow_superseded=True, session=session)
         proposals = {
@@ -567,6 +572,67 @@ class AgentProposalWorker:
                 candidates[path] = transformed
                 bases[path] = source.sha256
         return candidates, sorted(pdfs), bases
+
+    def _requested_candidates(
+        self, job: AgentProposalResolution, request: dict[str, Any]
+    ) -> tuple[dict[str, bytes], list[str], dict[str, str]]:
+        """A decision a client without its own copy of the sources asked for (web_proposals).
+
+        Each named proposal is decided only in exactly the source version the client was
+        shown (its ``source_sha256`` and ``wrapper_sha256``); any later change refuses the
+        whole decision with ``source_changed``. The other half of a move pair is found and
+        decided with it, as for a phone decision (spec section 12).
+        """
+        from .proposal_decisions import wrappers
+        from .web_proposals import SOURCE_CHANGED
+
+        named = [value for value in request.get("proposals", []) if isinstance(value, dict)]
+        ids = [value["id"] for value in named]
+        if ids != list(job.proposal_ids):
+            raise AgentProposalError("decision request does not match its resolution")
+        grouped: dict[str, dict[str, dict | None]] = {}
+        for value in named:
+            grouped.setdefault(value["source_file"], {})[value["id"]] = value
+        located: set[str] = set()
+        for proposal_id in ids:
+            partner = move_partner(proposal_id)
+            if partner is None or partner in ids:
+                continue
+            grouped.setdefault(self._partner_source(partner), {})[partner] = None
+            located.add(partner)
+        candidates: dict[str, bytes] = {}
+        bases: dict[str, str] = {}
+        with self.session_factory() as session:
+            for path, selected in grouped.items():
+                source = session.get(SourceFile, path)
+                declared = {value["source_sha256"] for value in selected.values() if value is not None}
+                if source is None or source.deleted or (declared and declared != {source.sha256}):
+                    raise AgentProposalError(f"{SOURCE_CHANGED}: {path} changed after the proposals were loaded")
+                raw = self.store.path(source.object_sha256).read_bytes()
+                if _sha256(raw) != source.sha256:
+                    raise AgentProposalError(f"canonical source object is corrupt: {path}")
+                try:
+                    value = raw.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    raise AgentProposalError(f"proposal source is not UTF-8: {path}") from error
+                current = wrappers(path, value)
+                for proposal_id, named_value in selected.items():
+                    if named_value is not None and (current.get(proposal_id) or ("",))[0] != named_value["wrapper_sha256"]:
+                        raise AgentProposalError(f"{SOURCE_CHANGED}: {proposal_id} changed after it was loaded")
+                ordered = [i for i in ids if i in selected] + sorted(set(selected) - set(ids))
+                try:
+                    transformed = transform_proposals(path, value, ordered, job.action).encode("utf-8")
+                except ProposalRefused as error:
+                    if set(selected) & located:
+                        raise AgentProposalError(
+                            f"{MOVE_INCOMPLETE}: the other half of this move is no longer pending in {path}"
+                        ) from error
+                    raise
+                candidates[path] = transformed
+                bases[path] = source.sha256
+        filename = request.get("filename")
+        pdfs = [filename] if isinstance(filename, str) and Path(filename).name == filename else []
+        return candidates, pdfs, bases
 
     def _partner_source(self, partner: str) -> str:
         """The canonical source holding the pending move half ``partner`` (spec section 12).

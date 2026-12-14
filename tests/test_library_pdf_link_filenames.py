@@ -23,7 +23,7 @@ def test_published_links_name_library_pdfs_by_filename(tmp_path):
     link_base = docs / "docs-import-b807/pdf"
     link_base.mkdir(parents=True)
     targets = [
-        "../../.thoughts/projects/4ced/default/MolmoAct2_3029bc601e4d.pdf",
+        "../../.thoughts/projects/0a1b/default/Example_Paper_ebe6aaf90a9e.pdf",
         "../../docs-concepts/pdf/concepts_math500.pdf",
         "concepts_grpo.pdf",  # already a Library filename
         "../../../outside/elsewhere.pdf",  # not a Library PDF
@@ -41,7 +41,7 @@ def test_published_links_name_library_pdfs_by_filename(tmp_path):
     assert native_renderer._name_library_pdfs_in_links(published, link_base, docs) == 2
     actions = [annotation.get_object()["/A"] for annotation in PdfReader(published).pages[0]["/Annots"]]
     assert [str(action.get("/F")) for action in actions[:5]] == [
-        "MolmoAct2_3029bc601e4d.pdf",
+        "Example_Paper_ebe6aaf90a9e.pdf",
         "concepts_math500.pdf",
         "concepts_grpo.pdf",
         "../../../outside/elsewhere.pdf",

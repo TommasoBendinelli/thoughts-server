@@ -473,13 +473,36 @@ def html_drawing_operation(sequence: int, **fields) -> dict:
     return operation
 
 
+def test_clear_and_undo_live_page_feedback_in_batches(client, auth_headers):
+    ids = [str(uuid.uuid4()) for _ in range(5)]
+    for revision in (1, 2, 3):
+        batch = []
+        for position, identifier in enumerate(ids):
+            sequence = (revision - 1) * len(ids) + position + 1
+            fields = dict(feedback_id=identifier, revision=revision, deleted=revision == 2,
+                          updated_at=f"2026-10-28T09:00:0{revision}.000Z")
+            if position == 0:
+                operation = attachment_operation(sequence, polarity="negative", **fields)
+            else:
+                operation = html_drawing_operation(sequence, drawing={**STROKES, "snapshot": SNAPSHOT}, **fields)
+            operation["base_revision"] = revision - 1 or None
+            batch.append(operation)
+        result = post(client, auth_headers, *batch)
+        assert result.status_code == 200, result.text
+        assert [row["outcome"] for row in result.json()["results"]] == ["applied"] * len(ids)
+        visible = feedback_rows(client.get("/v1/projections", headers=auth_headers).json()["projections"])
+        assert {row["payload"]["feedback_id"] for row in visible} == (set() if revision == 2 else set(ids))
+
+
 # 10.1 (18 Nov: the pencil on an HTML page of interactive plots did nothing).
 def test_a_drawing_in_an_html_attachment_is_made_on_a_snapshot(client, auth_headers):
     assert "document_feedback_html_drawing_v1" in client.get("/v1/health").json()["capabilities"]
     identifier = str(uuid.uuid4())
     drawing = {**STROKES, "snapshot": SNAPSHOT}
-    assert outcome(client, auth_headers, html_drawing_operation(1, feedback_id=identifier, drawing=drawing)) == "applied"
+    operation = html_drawing_operation(1, feedback_id=identifier, drawing=drawing, comment="Why does the curve flatten?")
+    assert outcome(client, auth_headers, operation) == "applied"
     record = stored(client, identifier).payload
+    assert record["comment"] == "Why does the curve flatten?"
     assert record["view"] == "html_attachment" and record["drawing"]["snapshot"] == SNAPSHOT
     assert record["anchor"]["html_attachment"] == ATTACHMENT and record["anchor"]["pdf"]["regions"] == []
     for snapshot in ({**SNAPSHOT, "object_sha256": "C" * 64}, {**SNAPSHOT, "media_type": "image/gif"},

@@ -270,7 +270,7 @@ class ThoughtsClient:
         if text is None or "\0" in text:
             raise authoring.AuthoringRefused("invalid_source", "Proposal authoring requires valid UTF-8 source without NUL.")
         # Generated files are rewritten by their generator; a withdrawal may still clean one up (8).
-        if not validated.remove and authoring.is_generated_source(authoring.owner_relative(path), text):
+        if not validated.decision and authoring.is_generated_source(authoring.owner_relative(path), text):
             raise authoring.AuthoringRefused(
                 "generated_source",
                 "This file is generated; change its generator or the generator's inputs instead of proposing an edit here.")
@@ -278,13 +278,17 @@ class ThoughtsClient:
             raise authoring.AuthoringRefused(
                 "source_conflict", "The source changed; read it again before preparing this edit.",
                 current_source_sha256=snapshot["sha256"])
+        # A generated part (the learned part of the Mental Model note) takes no new proposals either (8).
+        if validated.create:
+            authoring.refuse_generated_part(path, text, [(entry.start_line, entry.end_line)
+                                                         for entry in validated.entries])
         options: dict[str, Any] = {"now": self.now(), "previous_sha256": snapshot["sha256"]}
         if self.new_id is not None:
             options["new_id"] = self.new_id
-        if self.uniqueness_scan and not validated.remove:
+        if self.uniqueness_scan and not validated.decision:
             options["ids_elsewhere"] = self._ids_elsewhere(path)
         guard_warnings: list[dict[str, Any]] = []
-        if not validated.remove:
+        if not validated.decision:
             # Preventable build failures (guards.py): figure paths are rewritten, misplaced proposals refused.
             for index, entry in enumerate(validated.entries):
                 entry.replacement, rewritten = guards.rewrite_include_paths(
@@ -298,8 +302,9 @@ class ThoughtsClient:
                     for index, entry in enumerate(validated.entries)])
         authored = authoring.author(validated, path, text, **options)
         # Withdrawing half of a card move withdraws the whole move, wherever its other half is (12).
-        partner_write = self._partner_withdrawal(validated, path, authored) if validated.remove else None
-        if not validated.remove:
+        partner_write = (self._partner_withdrawal(validated, path, authored) if validated.remove
+                         else self._partner_acceptance(validated, path, authored) if validated.accept else None)
+        if not validated.decision:
             by_id = parse(path, authored.updated).by_id()
             written = []
             for index, entry in enumerate(validated.entries):
@@ -842,6 +847,9 @@ class ThoughtsClient:
             raise authoring.AuthoringRefused(
                 "generated_source", "This file is generated and its card markers would be lost; "
                 "mark the passage in the file it is generated from.")
+        if validated.start_line and validated.end_line:
+            authoring.refuse_generated_part(path, text, [(validated.start_line, validated.end_line)],
+                                            "review cards and card moves")
         if snapshot["sha256"] != validated.expected_source_sha256:
             # A retry of a move the server keeps as pending: deciding the proposal changed the source.
             if move and card_pending_moves.CAPABILITY in capabilities and (
@@ -1063,6 +1071,8 @@ class ThoughtsClient:
                 raise authoring.AuthoringRefused(
                     "generated_source", f"{path} is generated; change its generator or the generator's inputs "
                     "instead of proposing an edit here.")
+        authoring.refuse_generated_part(destination, destination_text, [(validated.line, validated.line)],
+                                        "moved passages")
         if snapshot["sha256"] != validated.expected_source_sha256:
             raise authoring.AuthoringRefused(
                 "source_conflict", "The source changed; read it again before preparing this move.",
@@ -1184,6 +1194,26 @@ class ThoughtsClient:
         authored.claims.append(claim)
         authored.result.update(withdrawn_proposal_ids=[validated.proposal_id, partner], other_source=other_path,
                                other_source_sha256=sha256_hex(content), message=authoring.MOVE_WITHDRAWN)
+        return other_path, base, content
+
+    def _partner_acceptance(self, validated: authoring.AuthoringRequest, path: str,
+                            authored: authoring.Authored) -> tuple[str, dict[str, Any], bytes] | None:
+        """The other source an acceptance writes: the other half of a card move, pending elsewhere."""
+        partner = move_partner(validated.proposal_id)
+        if partner is None or "accepted_proposal_ids" in authored.result:
+            return None
+        located = self._locate_proposal(partner, skip=path)
+        if len(located) > 1:
+            raise authoring.AuthoringRefused(
+                "move_ambiguous", "The other half of this move is pending in more than one source; ask the user to decide it in Thoughts.")
+        if not located:
+            return None
+        other_path, base, text = located[0]
+        updated, claim = authoring.accept_partner(other_path, text, partner)
+        content = updated.encode("utf-8")
+        authored.claims.append(claim)
+        authored.result.update(accepted_proposal_ids=[validated.proposal_id, partner], other_source=other_path,
+                               other_source_sha256=sha256_hex(content), message=authoring.MOVE_ACCEPTED)
         return other_path, base, content
 
     def _locate_proposal(self, proposal_id: str, skip: str) -> list[tuple[str, dict[str, Any], str]]:
@@ -1952,13 +1982,13 @@ class ThoughtsClient:
         })
         if record.get("device_id"):
             result["device_id"] = record["device_id"]
-        if record.get("command") == authoring.REMOVE:
+        if record.get("command") in (authoring.REMOVE, authoring.ACCEPT):
             decisions = answer.get("proposal_decisions")
             if isinstance(decisions, list):
                 result["proposal_decisions"] = decisions
             if outcome == "merged":
                 result = self._verify_withdrawn_merge(path, applied, result)
-        if outcome == "merged" and record.get("command") != authoring.REMOVE:
+        if outcome == "merged" and record.get("command") not in (authoring.REMOVE, authoring.ACCEPT):
             result = self._verify_merged(path, applied, result)
         elif outcome not in ("applied", "duplicate", "merged"):
             self.store.delete(key)
