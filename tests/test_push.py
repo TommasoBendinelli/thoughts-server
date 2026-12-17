@@ -16,7 +16,7 @@ import logging
 import re
 import threading
 import urllib.parse
-from datetime import datetime
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -34,7 +34,7 @@ from thoughts_server import config as config_module
 from thoughts_server.api import create_app
 from thoughts_server.config import Settings
 from thoughts_server.models import Base, Device, PushRegistration
-from thoughts_server.push import token_digest
+from thoughts_server.push import message_body, token_digest
 
 MAC = {"Authorization": "Bearer test-token"}  # the device that sends agent notes
 THIRD = {"Authorization": "Bearer third-token"}  # a second phone
@@ -114,13 +114,46 @@ class FakeGoogle:
 
 
 def expected_message(token: str, at: str, kind: str = "agent_notes") -> dict:
+    expires = int(datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()) + 3600
+    alert = {"agent_notes": "THOUGHTS_PUSH_AGENT_NOTES", "test": "THOUGHTS_PUSH_TEST"}[kind]
     return {
         "message": {
             "token": token,
             "data": {"kind": kind, "at": at},
             "android": {"priority": "HIGH", "ttl": "3600s", "collapse_key": kind},
+            "apns": {
+                "headers": {
+                    "apns-priority": "10",
+                    "apns-push-type": "alert",
+                    "apns-collapse-id": kind,
+                    "apns-expiration": str(expires),
+                },
+                "payload": {
+                    "aps": {
+                        "alert": {"loc-key": alert},
+                        "sound": "default",
+                        "content-available": 1,
+                        "thread-id": kind,
+                    }
+                },
+            },
         }
     }
+
+
+def test_the_iphone_part_names_its_alert_by_key_and_expires_with_the_android_ping():
+    body = message_body("t", "agent_notes", "2026-11-14T18:00:00Z")
+    apns = body["message"]["apns"]
+    an_hour_later = datetime(2026, 11, 14, 19, 0, tzinfo=UTC)
+    assert apns["headers"]["apns-expiration"] == str(int(an_hour_later.timestamp()))
+    assert apns["payload"]["aps"]["alert"] == {"loc-key": "THOUGHTS_PUSH_AGENT_NOTES"}
+    # No text of any kind travels: only keys the app turns into words.
+    assert "title" not in json.dumps(apns) and "body" not in json.dumps(apns)
+    test = message_body("t", "test", "2026-11-14T18:00:00Z")["message"]["apns"]
+    assert test["payload"]["aps"]["alert"] == {"loc-key": "THOUGHTS_PUSH_TEST"}
+    # A time that cannot be read leaves the expiry to FCM; the rest stays.
+    odd = message_body("t", "agent_notes", "later")["message"]["apns"]
+    assert "apns-expiration" not in odd["headers"] and odd["headers"]["apns-priority"] == "10"
 
 
 def push_settings(settings: Settings, credentials: Path | None) -> Settings:
